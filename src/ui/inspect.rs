@@ -52,7 +52,7 @@ impl Inspector {
 impl Desk {
     pub(super) fn registers(&mut self, ui: &mut Ui) {
         if self.inspect.registers.is_empty() {
-            ui.weak("H743 暂停后读取内核寄存器。");
+            ui.weak("目标暂停后读取内核寄存器。");
             return;
         }
         ScrollArea::vertical().show(ui, |ui| {
@@ -214,13 +214,53 @@ impl Desk {
     pub(super) fn memory(&mut self, ui: &mut Ui) {
         let ready = self.stopped();
         let s = &mut self.inspect;
+        let map = &self.target;
         if s.count == 0 {
-            s.count = 64;
-            s.address = "0x20000000".into()
+            if let Some(r) = map.default_region() {
+                s.address = format!("0x{:08X}", r.range.start);
+                s.count = (r.range.end - r.range.start).min(64) as usize;
+            } else {
+                ui.weak("芯片目录未提供可读 RAM 或 Flash 区域。");
+                return;
+            }
         }
         let mut read = false;
         let mut write = None;
+        let parse = |text: &str| {
+            let text = text.trim();
+            u64::from_str_radix(
+                text.strip_prefix("0x")
+                    .or_else(|| text.strip_prefix("0X"))
+                    .unwrap_or(text),
+                16,
+            )
+            .ok()
+        };
+        let before = (s.address.clone(), s.count);
         ui.horizontal_wrapped(|ui| {
+            let current = parse(&s.address).and_then(|at| map.region(at, 1));
+            ComboBox::from_id_salt("memory-region")
+                .width(132.)
+                .truncate()
+                .selected_text(current.map_or("选择区域", |r| &r.name))
+                .show_ui(ui, |ui| {
+                    for r in &map.regions {
+                        let label = format!(
+                            "{}   {:08X}–{:08X}   {}",
+                            r.name,
+                            r.range.start,
+                            r.range.end - 1,
+                            if r.writable { "读写" } else { "只读" }
+                        );
+                        if ui
+                            .selectable_label(current.is_some_and(|c| c.range == r.range), label)
+                            .clicked()
+                        {
+                            s.address = format!("0x{:08X}", r.range.start);
+                            s.count = s.count.min((r.range.end - r.range.start) as usize);
+                        }
+                    }
+                });
             ui.label("地址");
             ui.add(egui::TextEdit::singleline(&mut s.address).desired_width(110.));
             ui.add(
@@ -228,10 +268,25 @@ impl Desk {
                     .range(1..=4096)
                     .suffix(" 字节"),
             );
-            read = ui.add_enabled(ready, Button::new("读取")).clicked();
+            let valid = parse(&s.address).is_some_and(|at| map.readable(at, s.count));
+            read = ui
+                .add_enabled(ready && valid, Button::new("读取"))
+                .on_disabled_hover_text(if !valid {
+                    "地址或长度超出当前芯片的可读区域"
+                } else {
+                    "请先连接并暂停目标"
+                })
+                .clicked();
+            if !valid {
+                ui.colored_label(AMBER, "请输入单个可读区域内的地址和长度");
+            }
         });
+        if before.0 != s.address || before.1 != s.count {
+            s.bytes = None;
+            s.replacement.clear();
+        }
         if let Some((base, bytes)) = &s.bytes {
-            if bytes.len() <= 256 && *base >= 0x2000_0000 {
+            if bytes.len() <= 256 && map.writable(*base, bytes.len()) {
                 ui.horizontal_wrapped(|ui| {
                     ui.label("新字节");
                     ui.add(
@@ -239,7 +294,7 @@ impl Desk {
                             .desired_width(260.)
                             .font(egui::TextStyle::Monospace),
                     );
-                    if ui.add_enabled(ready, Button::new("写入 SRAM")).clicked() {
+                    if ui.add_enabled(ready, Button::new("写入 RAM")).clicked() {
                         let data = s.replacement.split_whitespace().collect::<String>();
                         write = Some((
                             format!(
@@ -270,19 +325,13 @@ impl Desk {
                 }
             });
         } else {
-            ui.weak("暂停后可读取片内 Flash 或单个 SRAM 区域。");
+            ui.weak("暂停后可读取所选芯片的 RAM 或 Flash，单次最多写入 256 字节可写 RAM。");
         }
         if read {
-            let text = s
-                .address
-                .trim()
-                .trim_start_matches("0x")
-                .trim_start_matches("0X");
             let count = s.count;
             s.bytes = None;
-            match u64::from_str_radix(text, 16) {
-                Ok(at) => self.act(Action::ReadMemory(at, count)),
-                Err(_) => self.note(RED, "地址必须为十六进制"),
+            if let Some(at) = parse(&s.address) {
+                self.act(Action::ReadMemory(at, count))
             }
         } else if let Some((message, action)) = write {
             self.confirm(message, action)
@@ -290,6 +339,13 @@ impl Desk {
     }
 
     pub(super) fn peripheral(&mut self, ui: &mut Ui) {
+        if self.svd_panel(ui) {
+            return;
+        }
+        if !self.target.builtin_gpio() {
+            ui.weak("请导入该芯片的 CMSIS-SVD 文件。");
+            return;
+        }
         let ready = self.stopped();
         let name = &mut self.inspect.peripheral;
         if name.is_empty() {

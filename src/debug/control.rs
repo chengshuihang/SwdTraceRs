@@ -1,7 +1,5 @@
 use super::*;
-use probe_rs::flashing::FlashLoader;
 use reset_latch::ResetLatch;
-use std::{fs::File, io::Read};
 pub(super) fn state(core: &mut Core<'_>) -> Result<&'static str> {
     Ok(match core.status()? {
         CoreStatus::Halted(_) => "halted",
@@ -86,37 +84,6 @@ pub(super) fn verified_reset(core: &mut Core<'_>) -> Result<String> {
     }
 }
 
-pub(super) fn image_loader(session: &Session, path: &std::path::Path) -> Result<FlashLoader> {
-    let mut loader = session.target().flash_loader();
-    let mut image = String::new();
-    File::open(path)?
-        .take(5_000_001)
-        .read_to_string(&mut image)?;
-    ensure!(image.len() <= 5_000_000, "IHEX image too large");
-    let mut upper = 0;
-    let mut end = 0;
-    let mut eof = false;
-    for line in ihex::Reader::new(&image) {
-        ensure!(!eof, "records after IHEX end marker");
-        match line? {
-            ihex::Record::ExtendedLinearAddress(a) => upper = u64::from(a) << 16,
-            ihex::Record::Data { offset, value } => {
-                let at = upper + u64::from(offset);
-                ensure!(
-                    within(FLASH, at, value.len()) && at >= end,
-                    "IHEX record outside internal Flash or overlapping"
-                );
-                loader.add_data(at, &value)?;
-                end = at + value.len() as u64;
-            }
-            ihex::Record::EndOfFile => eof = true,
-            _ => bail!("unexpected IHEX record"),
-        }
-    }
-    ensure!(eof && end != 0, "empty or truncated IHEX image");
-    Ok(loader)
-}
-
 pub(super) fn clear_owned(core: &mut Core<'_>, owned: &mut BTreeSet<u64>, at: u64) -> Result<()> {
     if !owned.contains(&at) {
         return Ok(());
@@ -153,10 +120,15 @@ fn finish_temporary(
     cleanup(owned, at).context("临时断点清理未确认，请检查断点面板")
 }
 
-fn run_to(core: &mut Core<'_>, owned: &mut BTreeSet<u64>, at: u64) -> Result<bool> {
+pub(super) fn run_to(
+    core: &mut Core<'_>,
+    owned: &mut BTreeSet<u64>,
+    code: &TargetMap,
+    at: u64,
+) -> Result<bool> {
     ensure!(
-        at % 2 == 0 && within(FLASH, at, 2),
-        "step destination is outside internal Flash"
+        at % 2 == 0 && code.executable(at, 2),
+        "目标地址不在芯片可执行区域"
     );
     let pc: u32 = core.read_core_reg(core.program_counter())?;
     if u64::from(pc) == at {
@@ -176,7 +148,7 @@ fn run_to(core: &mut Core<'_>, owned: &mut BTreeSet<u64>, at: u64) -> Result<boo
         core.run()?;
         if core.wait_for_core_halted(SOURCE_RETURN_WAIT).is_err() {
             core.halt(Duration::from_millis(450))?;
-            bail!("source step did not reach a stopping point before the deadline (3600 ms)");
+            bail!("3.6 秒内未到达 0x{at:08X}，已暂停目标");
         }
         let stopped: u32 = core.read_core_reg(core.program_counter())?;
         Ok(temporary_step_hit(
@@ -228,15 +200,12 @@ fn instruction_return_address(bytes: &[u8], pc: u64) -> Result<Option<u64>> {
 
 pub(super) fn instruction_step_over(
     core: &mut Core<'_>,
+    code: &TargetMap,
     owned: &mut BTreeSet<u64>,
 ) -> Result<bool> {
     let pc: u32 = core.read_core_reg(core.program_counter())?;
     let at = u64::from(pc) & !1;
-    let readable = |n| {
-        [FLASH, DTCM, AXI, D2, D3]
-            .into_iter()
-            .any(|r| within(r, at, n))
-    };
+    let readable = |n| code.executable(at, n);
     ensure!(
         readable(2),
         "instruction address is outside supported memory; target left paused"
@@ -253,7 +222,7 @@ pub(super) fn instruction_step_over(
     }
     if let Some(next) = instruction_return_address(&bytes[..width], at)? {
         // run_to validates the return address and preserves existing comparators.
-        run_to(core, owned, next)
+        run_to(core, owned, code, next)
     } else {
         core.step()?;
         Ok(false)
@@ -262,6 +231,7 @@ pub(super) fn instruction_step_over(
 
 pub(super) fn source_step(
     core: &mut Core<'_>,
+    code: &TargetMap,
     owned: &mut BTreeSet<u64>,
     debug: &DebugInfo,
     mode: Step,
@@ -278,7 +248,7 @@ pub(super) fn source_step(
             .nth(1)
             .context("caller frame unavailable")?;
         let addr: u64 = caller.pc.try_into()?;
-        return run_to(core, owned, addr & !1);
+        return run_to(core, owned, code, addr & !1);
     }
     let cs = Capstone::new()
         .arm()
@@ -291,7 +261,7 @@ pub(super) fn source_step(
         .and_then(|l| l.line.map(|n| (l.path, n)));
     if first.is_none() {
         if mode == Step::Over {
-            return instruction_step_over(core, owned);
+            return instruction_step_over(core, code, owned);
         }
         core.step()?;
         return Ok(false);
@@ -301,14 +271,14 @@ pub(super) fn source_step(
     for _ in 0..96 {
         let a = u64::from(pc) & !1;
         let mut jumped = false;
-        if mode == Step::Over && within(FLASH, a, 4) {
+        if mode == Step::Over && code.executable(a, 4) {
             let mut bytes = [0u8; 4];
             core.read_8(a, &mut bytes)?;
             if let Ok(v) = cs.disasm_count(&bytes, a, 1) {
                 if let Some(i) = v.iter().next() {
                     if matches!(i.mnemonic(), Some("bl" | "blx")) {
                         let next = a + i.bytes().len() as u64;
-                        internal_stop = run_to(core, owned, next)?;
+                        internal_stop = run_to(core, owned, code, next)?;
                         pc = core.read_core_reg(core.program_counter())?;
                         if !internal_stop {
                             return Ok(false);
@@ -414,9 +384,10 @@ mod tests {
     }
     #[test]
     fn rejects_memory_edges() {
-        assert!(within(DTCM, 0x2001_fffc, 4));
-        assert!(!within(DTCM, 0x2001_fffd, 4));
-        assert!(!within(FLASH, u64::MAX, 4));
-        assert!(!within(FLASH, 0x0800_0000, 0));
+        let ram = 0x2000_0000..0x2002_0000;
+        assert!(within(ram.clone(), 0x2001_fffc, 4));
+        assert!(!within(ram, 0x2001_fffd, 4));
+        assert!(!within(0x0800_0000..0x0801_0000, u64::MAX, 4));
+        assert!(!within(0x0800_0000..0x0801_0000, 0x0800_0000, 0));
     }
 }

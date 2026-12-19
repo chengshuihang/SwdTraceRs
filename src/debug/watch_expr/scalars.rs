@@ -1,6 +1,6 @@
 //! Read-only index. Do not build probe-rs's entire static variable cache to
 //! read one scalar: evaluating unrelated data can exhaust the Watch budget.
-use super::{watch_readable, Scalar};
+use super::Scalar;
 use anyhow::{ensure, Result};
 use gimli::{self as g, AttributeValue as A, DwarfSections, EndianSlice, LittleEndian, SectionId};
 use object::{Object, ObjectSection, ObjectSymbol, SectionKind, SymbolKind};
@@ -145,7 +145,8 @@ pub(crate) fn build(bytes: &[u8]) -> Result<Index> {
                 sec.kind(),
                 SectionKind::Data | SectionKind::UninitializedData | SectionKind::ReadOnlyData
             ) || addr.checked_sub(sec.address())?.checked_add(sym.size())? > sec.size()
-                || !watch_readable(addr, sym.size() as usize)
+                // Index independently of the attached target. Access is checked on each read.
+                || addr.checked_add(sym.size())? > 1u64<<32
             {
                 return None;
             }

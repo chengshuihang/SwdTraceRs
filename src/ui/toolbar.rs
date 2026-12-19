@@ -58,7 +58,7 @@ impl Tool {
             Out => "步出",
             Reset => "复位并暂停",
             Verify => "校验 HEX",
-            Flash => "烧写 HEX",
+            Flash => "烧写…",
             Find => "查找源码",
             GoTo => "跳转到行",
             Breakpoint => "切换断点",
@@ -116,7 +116,7 @@ impl Tool {
             Mode => "切换 F5、F6 的步进单位，不改变反汇编显示",
             Reset => "系统复位并暂停，不烧写 Flash",
             Verify => "选择 HEX 文件并校验片内 Flash",
-            Flash => "选择 HEX 文件，确认后烧写并校验",
+            Flash => "先选择 ELF、HEX、S19、SREC 或 BIN，再确认烧写",
             Find => "按文件名或路径过滤源码",
             GoTo => "输入源码行号后按回车",
             Breakpoint => "点击选择一行源码后，添加或移除该行硬件断点",
@@ -161,6 +161,9 @@ fn shortcut(event: &egui::Event) -> Option<Tool> {
     else {
         return None;
     };
+    if *key == Key::F11 && modifiers.matches_exact(Modifiers::SHIFT) {
+        return Some(Flash);
+    }
     if *key == Key::F9 && modifiers.is_none() {
         return Some(Breakpoint);
     }
@@ -234,17 +237,44 @@ impl Toolbar {
     }
 }
 
+fn pick_elf() -> Option<PathBuf> {
+    FileDialog::new()
+        .add_filter("ARM ELF", &["elf", "axf", "out"])
+        .pick_file()
+}
+
 impl Desk {
     // Missing source mappings must not turn a step-over into an instruction step-into.
     fn instruction_only(&self) -> bool {
         if let State::Halted { pc, .. } = &self.state {
-            !self.full
-                || !self
-                    .image
-                    .as_ref()
-                    .is_some_and(|img| img.has_debug && img.location((*pc).into()).is_some())
+            !self
+                .image
+                .as_ref()
+                .is_some_and(|img| img.has_debug && img.location((*pc).into()).is_some())
         } else {
             false
+        }
+    }
+
+    fn verify_blocker(&self) -> Option<&'static str> {
+        if self.confirmation.is_some() {
+            Some("请先处理当前确认窗口")
+        } else if self.toolbar.help {
+            Some("请先关闭快捷键一览")
+        } else if self.failed {
+            Some("调试线程不可用")
+        } else if self.busy {
+            Some("请等待当前操作完成")
+        } else if !self.connected() {
+            Some("请先连接目标芯片")
+        } else if self.traces.live {
+            Some("请先停止采样")
+        } else if !self.state.halted() {
+            Some("请先暂停目标芯片（F4）")
+        } else if !self.breakpoints.is_empty() {
+            Some("请先移除本会话的硬件断点")
+        } else {
+            None
         }
     }
 
@@ -252,7 +282,7 @@ impl Desk {
         if self.confirmation.is_some() || (self.toolbar.help && tool != Help) {
             return false;
         }
-        if matches!(tool, Layout | Help) {
+        if matches!(tool, Flash | Layout | Help) {
             return true;
         }
         if self.failed || self.busy {
@@ -271,15 +301,14 @@ impl Desk {
             Pause => self.state == State::Running,
             Mode => !self.instruction_only(),
             Into => self.state.halted(),
-            Over => self.stopped(),
-            Out => self.stopped() && self.image.as_ref().is_some_and(|img| img.has_debug),
-            Reset => self.stopped() && !self.traces.live,
-            Flash | Verify => self.stopped() && !self.traces.live && self.breakpoints.is_empty(),
-            Find => self.image.is_some(),
+            Over => self.state.halted(),
+            Out => self.state.halted() && self.image.as_ref().is_some_and(|img| img.has_debug),
+            Reset => self.state.halted() && !self.traces.live,
+            Flash => true,
+            Verify => self.verify_blocker().is_none(),
+            Find => self.image.as_ref().is_some_and(|img| !img.files.is_empty()),
             GoTo => self.editor.has_file(),
-            Breakpoint => {
-                self.full && self.connected() && self.editor.selected_breakpoint().is_some()
-            }
+            Breakpoint => self.connected() && self.editor.selected_breakpoint().is_some(),
             Follow => self.image.is_some() && self.state.halted(),
             Layout | Help => true,
         }
@@ -298,10 +327,7 @@ impl Desk {
             )),
             Detach => self.submit(Command::Disconnect),
             Open => {
-                if let Some(path) = FileDialog::new()
-                    .add_filter("ARM ELF", &["elf", "axf", "out"])
-                    .pick_file()
-                {
+                if let Some(path) = pick_elf() {
                     self.submit(Command::Load(path))
                 }
             }
@@ -313,26 +339,26 @@ impl Desk {
             Into | Over | Out => self.act(Action::Step(
                 tool.step(self.instruction_only() || self.toolbar.instruction),
             )),
-            Reset => self.confirm("对当前芯片执行系统复位并停在入口。".into(), Action::Reset),
-            Verify | Flash => {
+            Reset => {
+                let stop = if self.entry.trim().is_empty() {
+                    "复位入口（汇编）"
+                } else {
+                    self.entry.trim()
+                };
+                self.confirm(
+                    format!("复位并停在 {stop}？找不到符号时停在复位入口。"),
+                    Action::Reset(self.entry.clone()),
+                )
+            }
+            Verify => {
                 if let Some(path) = FileDialog::new()
-                    .add_filter("Intel HEX", &["hex", "ihex"])
+                    .add_filter("Intel HEX", &["hex", "ihex", "ihx"])
                     .pick_file()
                 {
-                    if tool == Flash {
-                        self.confirm(
-                            format!(
-                                "将覆盖 {} 的对应 Flash 扇区并校验。\n{}",
-                                self.chip,
-                                path.display()
-                            ),
-                            Action::Flash(path, true),
-                        )
-                    } else {
-                        self.act(Action::Flash(path, false))
-                    }
+                    self.act(Action::Verify(path))
                 }
             }
+            Flash => self.pick_firmware(),
             Find | GoTo | Follow => {
                 let tab = if tool == Find {
                     Tab::Files
@@ -359,11 +385,15 @@ impl Desk {
     }
 
     pub(super) fn toolbar(&mut self, ui: &mut Ui, dock: &mut DockState<Tab>) {
-        let mut action = pressed(ui.ctx());
+        let mut action = if self.program.is_none() {
+            pressed(ui.ctx())
+        } else {
+            None
+        };
         let forced = self.instruction_only();
         let instruction = forced || self.toolbar.instruction;
         let button = |desk: &Desk, ui: &mut Ui, tool: Tool, action: &mut Option<Tool>| {
-            if icons::button(ui, tool, desk.available(tool), instruction) {
+            if icons::button(ui, tool, desk, instruction) {
                 *action = Some(tool)
             }
         };
@@ -389,8 +419,7 @@ impl Desk {
                             ui.selectable_value(&mut self.selected, i, p.to_string());
                         }
                     });
-                ui.add(egui::TextEdit::singleline(&mut self.chip).desired_width(120.))
-                    .on_hover_text("probe-rs 芯片全名");
+                self.chip_picker(ui);
                 ui.scope(|ui| {
                     if ui.is_enabled() {
                         ui.visuals_mut().override_text_color = Some(AMBER)
@@ -447,6 +476,14 @@ impl Desk {
                 button(self, ui, tool, &mut action)
             }
             ui.separator();
+            ui.horizontal(|ui| {
+                ui.label("停在");
+                super::program::entry_input(
+                    ui,
+                    &mut self.entry,
+                    self.image.as_ref().map(|img| &img.functions),
+                );
+            });
             for tool in [Reset, Verify, Flash] {
                 button(self, ui, tool, &mut action)
             }
@@ -487,7 +524,23 @@ mod tests {
         );
         assert_eq!(
             shortcut(&key_event(Key::F11, Modifiers::SHIFT, false)),
-            None
+            Some(Flash)
+        );
+    }
+
+    #[test]
+    fn firmware_picker_works_without_a_paused_session() {
+        let mut desk = Desk::new(&egui::Context::default());
+        assert!(desk.available(Flash) && !desk.available(Verify));
+        desk.state = State::Running;
+        desk.traces.live = true;
+        desk.breakpoints.insert(0x0800_0000);
+        assert!(desk.available(Flash) && !desk.available(Verify));
+        desk.busy = true;
+        assert!(desk.available(Flash));
+        assert_eq!(
+            shortcut(&key_event(Key::F11, Modifiers::CTRL, false)),
+            Some(Verify)
         );
     }
 
@@ -530,7 +583,6 @@ mod tests {
             sp: 0,
             reason: String::new(),
         };
-        desk.full = true;
         desk.toolbar.instruction = false;
         assert!(desk.available(Continue) && !desk.available(Pause));
         assert!(desk.instruction_only() && !desk.available(Mode));

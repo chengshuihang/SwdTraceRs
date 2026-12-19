@@ -1,4 +1,5 @@
 use super::*;
+mod program;
 use probe_rs::flashing::DownloadOptions;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 
@@ -26,6 +27,7 @@ impl Worker {
                 live: false,
                 interval: 30,
                 step_hit: None,
+                force_assembly: false,
             };
             engine.run(rx);
         });
@@ -66,6 +68,7 @@ struct Engine {
     live: bool,
     interval: u32,
     step_hit: Option<u32>,
+    force_assembly: bool,
 }
 
 impl Engine {
@@ -139,7 +142,6 @@ impl Engine {
         let Some(dev) = self.device.as_mut() else {
             return;
         };
-        let full = dev.full;
         let mut state = match dev.snapshot() {
             Ok(state) => state,
             Err(e) => {
@@ -162,7 +164,34 @@ impl Engine {
         self.state = state;
         self.frames.clear();
         self.emit(Event::State(self.state.clone(), self.epoch));
-        if self.state.halted() && full {
+        let force_assembly = std::mem::take(&mut self.force_assembly);
+        if let State::Halted { pc, .. } = self.state {
+            let at = u64::from(pc) & !1;
+            if force_assembly
+                || self
+                    .image
+                    .as_ref()
+                    .and_then(|img| img.location(at))
+                    .is_none()
+            {
+                if let Some(dev) = self.device.as_mut() {
+                    if let Some(size) = dev.map.window(at) {
+                        let mut data = vec![0; size];
+                        let read = dev
+                            .session
+                            .core(0)
+                            .and_then(|mut core| core.read(at, &mut data));
+                        match read {
+                            Ok(()) => self.emit(Event::Assembly(at, data)),
+                            Err(e) => self.report(anyhow!("无法读取 0x{at:08X} 处指令，{e}")),
+                        }
+                    } else {
+                        self.emit(Event::Notice(format!("PC 0x{at:08X} 不在芯片可执行区")));
+                    }
+                }
+            }
+        }
+        if self.state.halted() {
             if let Err(e) = self.sample(false) {
                 self.report(e)
             }
@@ -220,7 +249,8 @@ impl Engine {
 
     fn locals(&mut self, i: usize) -> Result<()> {
         let info = self.symbols.as_ref().context("未载入符号")?.debug()?;
-        let mut core = self.device.as_mut().context("未连接")?.session.core(0)?;
+        let dev = self.device.as_mut().context("未连接")?;
+        let mut core = dev.session.core(0)?;
         ensure!(control::state(&mut core)? == "halted", "CPU 已恢复运行");
         let f = self.frames.get_mut(i).context("无效栈帧")?;
         let mut rows = Vec::new();
@@ -228,7 +258,7 @@ impl Engine {
             let mut parent = cache.root_variable().clone();
             info.cache_deferred_variables(
                 cache,
-                &mut core,
+                &mut watch_expr::WatchMemory::new(&mut core, &dev.map),
                 &mut parent,
                 probe_rs_debug::stack_frame::StackFrameInfo {
                     registers: &f.registers,
@@ -259,7 +289,8 @@ impl Engine {
             return Ok(());
         }
         let img = self.image.as_ref().context("缺少 ELF")?;
-        let mut core = self.device.as_mut().context("未连接")?.session.core(0)?;
+        let dev = self.device.as_mut().context("未连接")?;
+        let mut core = dev.session.core(0)?;
         let expected = if running { "running" } else { "halted" };
         if control::state(&mut core)? != expected {
             return Ok(());
@@ -267,7 +298,11 @@ impl Engine {
         let time = Instant::now();
         let mut values = Vec::with_capacity(self.watch.len());
         for &i in &self.watch {
-            let g = &img.globals[i];
+            let g = img
+                .globals
+                .get(i)
+                .filter(|g| dev.map.sampleable(g))
+                .context("采样变量不在当前芯片的可读 RAM 内")?;
             values.push(read_scalar(&mut core, g.address, g.width)?);
         }
         if control::state(&mut core)? != expected {
@@ -292,6 +327,14 @@ impl Engine {
 
     fn execute(&mut self, cmd: Command) -> Result<()> {
         match cmd {
+            Command::Program(request) => {
+                let result = self.program(request);
+                if let Some(dev) = &self.device {
+                    self.emit(Event::Breakpoints(dev.owned.clone()));
+                }
+                self.refresh(true);
+                result?;
+            }
             Command::Scan => {
                 ensure!(self.device.is_none(), "请先断开");
                 self.emit(Event::Probes(
@@ -301,9 +344,9 @@ impl Engine {
             Command::Attach(probe, chip, speed) => {
                 ensure!(self.device.is_none(), "请先断开");
                 let (dev, actual) = Device::open(probe, &chip, speed)?;
-                let full = dev.full;
+                let map = dev.map.clone();
                 self.device = Some(dev);
-                self.emit(Event::Attached(chip, actual, full));
+                self.emit(Event::Attached(map, actual));
             }
             Command::Disconnect => self.disconnect(),
             Command::Load(path) => {
@@ -329,13 +372,6 @@ impl Engine {
                 }
             }
             Command::Breakpoint(at, set) => {
-                if set {
-                    let image = self.image.as_ref().context("请先载入 ELF")?;
-                    ensure!(
-                        image.rows.values().flatten().any(|r| r[0] == at),
-                        "地址没有可执行源码映射"
-                    );
-                }
                 let dev = self.device.as_mut().context("未连接")?;
                 let result = dev.breakpoint(at, set);
                 let owned = dev.owned.clone();
@@ -347,10 +383,7 @@ impl Engine {
                 )));
             }
             Command::Watch(ids, live, interval) => {
-                ensure!(
-                    self.device.as_ref().is_some_and(|d| d.full),
-                    "当前芯片不支持变量采样"
-                );
+                let dev = self.device.as_ref().context("未连接")?;
                 let image = self.image.as_ref().context("缺少 ELF")?;
                 ensure!(
                     ids.len() <= 6 && (!live || !ids.is_empty()) && (1..=5000).contains(&interval),
@@ -358,8 +391,8 @@ impl Engine {
                 );
                 ensure!(
                     ids.iter()
-                        .all(|&i| image.globals.get(i).is_some_and(Global::in_ram)),
-                    "仅允许监视片内 SRAM 标量"
+                        .all(|&i| image.globals.get(i).is_some_and(|g| dev.map.sampleable(g))),
+                    "仅允许采样当前芯片可读 RAM 中的标量"
                 );
                 self.watch = ids;
                 self.live = live;
@@ -379,15 +412,14 @@ impl Engine {
                     &op,
                     Action::Step(_)
                         | Action::Resume
-                        | Action::Reset
-                        | Action::Flash(..)
+                        | Action::Reset(_)
                         | Action::Write(..)
                         | Action::WriteMemory(..)
                 );
                 if refresh {
                     self.step_hit = None;
                 }
-                let check_breakpoints = matches!(&op, Action::Step(_) | Action::Reset);
+                let check_breakpoints = matches!(&op, Action::Step(_) | Action::Reset(_));
                 let result = self.stopped(op);
                 if check_breakpoints {
                     if let Some(dev) = &self.device {
@@ -406,30 +438,27 @@ impl Engine {
     fn stopped(&mut self, op: Action) -> Result<()> {
         let dev = self.device.as_mut().context("未连接")?;
         ensure!(
-            dev.full || matches!(&op, Action::Resume | Action::Step(Step::Instruction)),
-            "此芯片仅支持基本内核控制"
-        );
-        ensure!(
             control::state(&mut dev.session.core(0)?)? == "halted",
             "目标未暂停"
         );
         if let Action::Frame(i) = op {
             return self.locals(i);
         }
-        if let Action::Flash(path, program) = op {
+        if let Action::Reset(entry) = op {
+            ensure!(!self.live, "请先停止采样");
+            let notice = self.reset_stop(&entry)?;
+            self.emit(Event::Notice(notice));
+            return Ok(());
+        }
+        if let Action::Verify(path) = op {
             ensure!(!self.live && dev.owned.is_empty(), "请先停止采样并移除断点");
-            let loader = control::image_loader(&dev.session, &path)?;
-            ensure!(
-                control::state(&mut dev.session.core(0)?)? == "halted",
-                "准备镜像期间目标已恢复运行"
-            );
-            if program {
-                let mut options = DownloadOptions::default();
-                options.keep_unwritten_bytes = true;
-                loader.commit(&mut dev.session, options)?;
-            }
-            loader.verify(&mut dev.session)?;
-            self.emit(Event::Notice(format!("Flash 校验通过  {}", path.display())));
+            let bytes = read_firmware(&path, FlashFormat::Hex)?;
+            let loader = firmware::image_loader(&mut dev.session, &bytes, FlashFormat::Hex)?;
+            let mut core = dev.session.core(0)?;
+            ensure!(control::state(&mut core)? == "halted", "目标未暂停");
+            firmware::compare(&loader, |at, buf| Ok(core.read(at, buf)?))?;
+            drop(core);
+            self.emit(Event::Notice(format!("HEX 校验通过  {}", path.display())));
             return Ok(());
         }
         let mut core = dev.session.core(0)?;
@@ -438,11 +467,9 @@ impl Engine {
                 core.run()?;
                 None
             }
-            Action::Reset => {
-                let notice = control::verified_reset(&mut core)?;
-                let active = core.hw_breakpoints()?;
-                dev.owned.retain(|at| active.contains(&Some(*at)));
-                Some(Event::Notice(notice))
+            Action::SvdRead(reg) => {
+                let v = reg.read(&mut core)?;
+                Some(Event::Peripheral(reg.name, reg.address, v))
             }
             Action::Step(mode) => {
                 let temporary = match mode {
@@ -451,10 +478,11 @@ impl Engine {
                         false
                     }
                     Step::InstructionOver => {
-                        control::instruction_step_over(&mut core, &mut dev.owned)?
+                        control::instruction_step_over(&mut core, &dev.map, &mut dev.owned)?
                     }
                     _ => control::source_step(
                         &mut core,
+                        &dev.map,
                         &mut dev.owned,
                         self.symbols.as_ref().context("缺少 ELF")?.debug()?,
                         mode,
@@ -465,14 +493,16 @@ impl Engine {
                 }
                 None
             }
-            Action::ReadMemory(at, n) => {
-                Some(Event::Memory(at, inspection::memory(&mut core, at, n)?))
-            }
+            Action::ReadMemory(at, n) => Some(Event::Memory(
+                at,
+                inspection::memory(&dev.map, &mut core, at, n)?,
+            )),
             Action::WriteMemory(at, data, old) => {
-                inspection::write_memory(&mut core, at, &data, &old)?;
+                inspection::write_memory(&dev.map, &mut core, at, &data, &old)?;
                 Some(Event::Notice(format!("0x{at:08X} 写入已读回验证")))
             }
             Action::Peripheral(name) => {
+                ensure!(dev.map.builtin_gpio(), "请导入当前芯片的 SVD");
                 let (at, v) = inspection::peripheral(&mut core, &name)?;
                 Some(Event::Peripheral(name, at, v))
             }
@@ -481,6 +511,7 @@ impl Engine {
                 let v = watch_expr::evaluate(
                     s.debug()?,
                     &s.index,
+                    &dev.map,
                     &mut core,
                     &mut self.frames,
                     i,
@@ -492,6 +523,7 @@ impl Engine {
                 let s = self.symbols.as_ref().context("缺少 ELF")?;
                 let m = watch_expr::members::expand(
                     &s.index,
+                    &dev.map,
                     &mut core,
                     &self.frames,
                     i,
@@ -505,6 +537,7 @@ impl Engine {
                 let edit = watch_expr::edit(
                     s.debug()?,
                     &s.index,
+                    &dev.map,
                     &mut core,
                     &mut self.frames,
                     i,
@@ -524,6 +557,7 @@ impl Engine {
                 let result = watch_expr::edit(
                     s.debug()?,
                     &s.index,
+                    &dev.map,
                     &mut core,
                     &mut self.frames,
                     i,
@@ -536,7 +570,7 @@ impl Engine {
                     result.text
                 )))
             }
-            Action::Frame(_) | Action::Flash(..) => unreachable!(),
+            Action::Frame(_) | Action::Reset(_) | Action::Verify(_) => unreachable!(),
         };
         drop(core);
         if let Some(event) = event {

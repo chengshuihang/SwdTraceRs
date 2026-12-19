@@ -1,8 +1,8 @@
-//! Native Cortex-M7 inspection for the qualified STM32H743 target.
+//! Register and memory access for the attached Cortex-M core.
 use anyhow::{ensure, Result};
-use probe_rs::{Core, MemoryInterface, RegisterId};
+use probe_rs::{Core, CoreType, MemoryInterface};
 
-use super::{within, AXI, D3, DTCM, FLASH};
+use super::TargetMap;
 
 const DHCSR: u64 = 0xe000_edf0;
 const S_HALT: u32 = 1 << 17;
@@ -25,15 +25,23 @@ fn valid_fault_address(cfsr: Option<u32>, mask: u32) -> bool {
 
 pub fn registers(core: &mut Core<'_>) -> Result<Vec<(String, Option<u32>)>> {
     ensure!(halted(core)?, "register inspection requires a halted core");
-    // STM32H743 Cortex-M7 DCRSR register selectors.
-    const NAMES: &[&str] = &[
-        "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "sp",
-        "lr", "pc", "xpsr", "msp", "psp",
-    ];
     let mut regs = Vec::new();
-    for (id, name) in NAMES.iter().enumerate() {
-        let read: Option<u32> = core.read_core_reg(RegisterId(id as u16)).ok();
-        regs.push(((*name).to_owned(), read));
+    for reg in core.registers().core_registers() {
+        let read: Option<u32> = core.read_core_reg(reg.id()).ok();
+        regs.push((reg.name().to_owned(), read));
+    }
+    // ARMv6-M and ARMv8-M Baseline do not expose the full fault-status block.
+    let faults = matches!(core.core_type(), CoreType::Armv7m | CoreType::Armv7em)
+        || (core.core_type() == CoreType::Armv8m
+            && core
+                .read_word_32(0xe000_ed00)
+                .is_ok_and(|v| matches!((v >> 4) & 0xfff, 0xd21 | 0xd22 | 0xd23 | 0xd31)));
+    if !faults {
+        ensure!(
+            halted(core)? && regs.iter().any(|(_, v)| v.is_some()),
+            "无法读取内核寄存器"
+        );
+        return Ok(regs);
     }
     let cfsr = core.read_word_32(CFSR).ok();
     let hfsr = core.read_word_32(HFSR).ok();
@@ -63,18 +71,8 @@ pub fn registers(core: &mut Core<'_>) -> Result<Vec<(String, Option<u32>)>> {
     Ok(regs)
 }
 
-fn data_ram(at: u64, n: usize) -> bool {
-    // Limit reads to one allowlisted on-chip data RAM bank at a time.
-    let d2_sram1 = 0x3000_0000..0x3002_0000;
-    let d2_sram2 = 0x3002_0000..0x3004_0000;
-    let d2_sram3 = 0x3004_0000..0x3004_8000;
-    [DTCM, AXI, d2_sram1, d2_sram2, d2_sram3, D3]
-        .into_iter()
-        .any(|r| within(r, at, n))
-}
-
-fn supported_memory(at: u64, n: usize) -> bool {
-    (1..=4096).contains(&n) && (within(FLASH, at, n) || data_ram(at, n))
+fn supported_memory(map: &TargetMap, at: u64, n: usize) -> bool {
+    (1..=4096).contains(&n) && map.readable(at, n)
 }
 
 fn decode_block(s: &str) -> Result<Vec<u8>> {
@@ -90,27 +88,33 @@ fn decode_block(s: &str) -> Result<Vec<u8>> {
         .collect()
 }
 
-fn checked_write(at: u64, desired: &str, expected: &str) -> Result<(Vec<u8>, Vec<u8>)> {
+fn checked_write(
+    map: &TargetMap,
+    at: u64,
+    desired: &str,
+    expected: &str,
+) -> Result<(Vec<u8>, Vec<u8>)> {
     let data = decode_block(desired)?;
     let before = decode_block(expected)?;
     ensure!(
-        data.len() == before.len() && data_ram(at, data.len()),
-        "write must fit within one approved SRAM bank and match the snapshot length"
+        data.len() == before.len() && map.writable(at, data.len()),
+        "写入必须限于当前芯片的一个可写 RAM 区域，且长度须匹配读取快照"
     );
     Ok((data, before))
 }
 
 pub fn write_memory(
+    map: &TargetMap,
     core: &mut Core<'_>,
     at: u64,
     desired: &str,
     expected: &str,
 ) -> Result<Vec<u8>> {
-    let (data, before) = checked_write(at, desired, expected)?;
+    let (data, before) = checked_write(map, at, desired, expected)?;
     ensure!(halted(core)?, "memory write requires a halted core");
-    super::watch_expr::verify_cache(core, at, data.len())?;
+    super::watch_expr::verify_cache(core, map, at, data.len())?;
     let mut actual = vec![0u8; data.len()];
-    core.read(at, &mut actual)?;
+    core.read_8(at, &mut actual)?;
     ensure!(
         actual == before,
         "RAM changed since the last read; no write"
@@ -118,11 +122,11 @@ pub fn write_memory(
     ensure!(halted(core)?, "target resumed before write");
     // Byte accesses only: never rewrite neighbouring bytes on an unaligned edit.
     // A probe failure can leave a partial write. Do not retry or auto-restore.
-    super::watch_expr::verify_cache(core, at, data.len())?;
+    super::watch_expr::verify_cache(core, map, at, data.len())?;
     core.write_8(at, &data)?;
     core.flush()?;
     ensure!(halted(core)?, "target resumed during write; result unknown");
-    core.read(at, &mut actual)?;
+    core.read_8(at, &mut actual)?;
     ensure!(
         halted(core)? && actual == data,
         "RAM write could not be verified; read again"
@@ -130,16 +134,18 @@ pub fn write_memory(
     Ok(actual)
 }
 
-pub fn memory(core: &mut Core<'_>, at: u64, n: usize) -> Result<Vec<u8>> {
+pub fn memory(map: &TargetMap, core: &mut Core<'_>, at: u64, n: usize) -> Result<Vec<u8>> {
     ensure!(
-        supported_memory(at, n),
-        "read must fit within Flash or one approved SRAM bank (1 to 4096 bytes)"
+        supported_memory(map, at, n),
+        "读取必须限于当前芯片的一个可读 RAM 或 Flash 区域（1 至 4096 字节）"
     );
     ensure!(halted(core)?, "memory inspection requires a halted core");
     let mut data = vec![0u8; n];
-    // The optimized read may align to 32 bits, always inside the same bank
-    // because all allowed boundaries are aligned to a word.
-    core.read(at, &mut data)?;
+    if at % 4 == 0 && n % 4 == 0 {
+        core.read(at, &mut data)?;
+    } else {
+        core.read_8(at, &mut data)?;
+    }
     ensure!(halted(core)?, "target resumed during memory inspection");
     Ok(data)
 }
@@ -150,6 +156,10 @@ mod tests {
 
     #[test]
     fn memory_is_bounded_and_never_writes_flash_or_peripherals() {
+        let map = TargetMap::for_target(&crate::debug::catalog::resolve("STM32H743VI").unwrap());
+        let checked_write =
+            |at, desired: &str, before: &str| super::checked_write(&map, at, desired, before);
+        let supported_memory = |at, n| super::supported_memory(&map, at, n);
         for base in [
             0x2000_0000,
             0x2400_0000,
@@ -182,6 +192,19 @@ mod tests {
         assert!(!supported_memory(0x3001_ffff, 2));
         assert!(!supported_memory(0x3004_7fff, 2));
         assert!(!supported_memory(0x3800_ffff, 2));
+    }
+
+    #[test]
+    fn writes_follow_target_permissions_even_below_0x20000000() {
+        let f = TargetMap::for_target(&crate::debug::catalog::resolve("STM32F407VG").unwrap());
+        let h = TargetMap::for_target(&crate::debug::catalog::resolve("STM32H743VI").unwrap());
+        let at = 0x1000_0000;
+        assert!(supported_memory(&f, at, 4));
+        assert!(checked_write(&f, at, "0102", "0000").is_ok());
+        assert!(checked_write(&h, at, "0102", "0000").is_err());
+        assert!(checked_write(&f, 0x1000_ffff, "0102", "0000").is_err());
+        assert!(!f.executable(at, 2));
+        assert!(!supported_memory(&f, 0x0810_0000, 1));
     }
 
     #[test]

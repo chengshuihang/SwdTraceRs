@@ -1,6 +1,11 @@
 //! All probe-rs objects stay on a single worker, including DWARF frame caches.
-mod catalog;
+pub mod catalog;
+mod target_map;
+pub use target_map::TargetMap;
 mod control;
+mod firmware;
+pub mod svd;
+pub use firmware::{default_base, read_firmware, FlashFormat, ProgramRequest};
 mod inspection;
 mod reset_latch;
 mod watch_expr;
@@ -22,12 +27,6 @@ use std::{
 };
 pub use watch_expr::{members::Members, Editable, Value};
 pub use worker::Worker;
-
-const FLASH: std::ops::Range<u64> = 0x0800_0000..0x0820_0000;
-const DTCM: std::ops::Range<u64> = 0x2000_0000..0x2002_0000;
-const AXI: std::ops::Range<u64> = 0x2400_0000..0x2408_0000;
-const D2: std::ops::Range<u64> = 0x3000_0000..0x3004_8000;
-const D3: std::ops::Range<u64> = 0x3800_0000..0x3801_0000;
 
 fn within(region: std::ops::Range<u64>, start: u64, n: usize) -> bool {
     n != 0
@@ -95,18 +94,6 @@ pub struct Global {
 }
 
 impl Global {
-    pub fn in_ram(&self) -> bool {
-        [
-            DTCM,
-            AXI,
-            0x3000_0000..0x3002_0000,
-            0x3002_0000..0x3004_0000,
-            0x3004_0000..0x3004_8000,
-            D3,
-        ]
-        .into_iter()
-        .any(|r| within(r, self.address, self.width))
-    }
     pub fn display(&self, bytes: &[u8]) -> String {
         watch_expr::scalar_display(self.kind, bytes)
     }
@@ -172,6 +159,7 @@ pub enum Step {
 
 pub enum Command {
     Scan,
+    Program(ProgramRequest),
     Load(PathBuf),
     Attach(Probe, String, u32),
     Disconnect,
@@ -185,16 +173,17 @@ pub enum Command {
 pub enum Action {
     Resume,
     Step(Step),
-    Reset,
+    Reset(String),
     Frame(usize),
     ReadMemory(u64, usize),
     WriteMemory(u64, String, String),
     Peripheral(String),
+    SvdRead(svd::Register),
     Evaluate(isize, String),
     Expand(isize, String),
     Prepare(isize, String),
     Write(isize, String, Editable, String),
-    Flash(PathBuf, bool),
+    Verify(PathBuf),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -221,7 +210,9 @@ pub type Variables = Vec<(String, String, String)>;
 pub enum Event {
     Probes(Vec<Probe>),
     Loaded(Arc<Image>),
-    Attached(String, u32, bool),
+    InvalidateImage,
+    Assembly(u64, Vec<u8>),
+    Attached(Arc<TargetMap>, u32),
     State(State, u64),
     Breakpoints(BTreeSet<u64>),
     Registers(Vec<(String, Option<u32>)>),
@@ -245,15 +236,15 @@ pub enum Event {
 
 struct Device {
     session: Session,
-    full: bool,
     owned: BTreeSet<u64>,
+    map: Arc<TargetMap>,
 }
 
 impl Device {
     fn open(selected: Probe, name: &str, khz: u32) -> Result<(Self, u32)> {
         ensure!((1..=50000).contains(&khz), "SWD 频率超出范围");
         let target = catalog::resolve(name)?;
-        let full = target.name == "STM32H743VI";
+        let map = Arc::new(TargetMap::for_target(&target));
         let probes = Lister::new().list_all();
         let mut matches = probes.iter().filter(|p| Probe::from(*p) == selected);
         let info = matches.next().context("探针已断开，请重新扫描")?;
@@ -267,7 +258,7 @@ impl Device {
         Ok((
             Self {
                 session,
-                full,
+                map,
                 owned: BTreeSet::new(),
             },
             actual,
@@ -298,8 +289,8 @@ impl Device {
 
     fn breakpoint(&mut self, at: u64, enable: bool) -> Result<()> {
         ensure!(
-            self.full && at % 2 == 0 && within(FLASH, at, 2),
-            "断点必须位于已支持的片内 Flash"
+            at % 2 == 0 && self.map.executable(at, 2),
+            "断点地址必须位于当前芯片的可执行区域"
         );
         let mut core = self.session.core(0)?;
         if !enable {
@@ -351,6 +342,7 @@ mod tests {
     use super::*;
     #[test]
     fn signed_samples_and_bounds() {
+        let map = TargetMap::for_target(&catalog::resolve("STM32H743VI").unwrap());
         let mut g = Global {
             name: "x".into(),
             ty: "i16".into(),
@@ -358,9 +350,20 @@ mod tests {
             address: 0x3001_fffe,
             kind: watch_expr::Scalar::Signed,
         };
-        assert!(g.in_ram());
+        assert!(map.sampleable(&g));
+        let f = TargetMap::for_target(&catalog::resolve("STM32F407VG").unwrap());
+        assert!(!f.sampleable(&g));
+        let ccm = Global {
+            name: "counter".into(),
+            ty: "u32".into(),
+            address: 0x1000_0000,
+            width: 4,
+            kind: watch_expr::Scalar::Unsigned,
+        };
+        assert!(f.sampleable(&ccm));
+        assert!(!map.sampleable(&ccm));
         assert_eq!(g.numeric(&[0xfe, 0xff]), -2.);
         g.address += 1;
-        assert!(!g.in_ram());
+        assert!(!map.sampleable(&g));
     }
 }

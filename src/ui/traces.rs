@@ -284,7 +284,7 @@ impl Desk {
             ui.weak("加载 ELF 后显示全局标量。");
             return;
         };
-        let ready = self.full && !self.busy && !self.traces.live;
+        let ready = self.connected() && !self.busy && !self.traces.live;
         let t = &mut self.traces;
         ui.add(egui::TextEdit::singleline(&mut t.filter).hint_text("变量名或地址"));
         ui.weak(format!(
@@ -316,9 +316,20 @@ impl Desk {
                         let toggle = egui::Checkbox::new(&mut checked, "");
                         if ui
                             .add_enabled(
-                                ready && g.in_ram() && (index.is_some() || t.ids.len() < 6),
+                                ready
+                                    && self.target.sampleable(g)
+                                    && (index.is_some() || t.ids.len() < 6),
                                 toggle,
                             )
+                            .on_disabled_hover_text(if !self.target.sampleable(g) {
+                                "只能采样所选芯片的可读 RAM 标量"
+                            } else if t.live {
+                                "请先停止采样"
+                            } else if t.ids.len() >= 6 {
+                                "最多选择 6 个通道"
+                            } else {
+                                "请先连接目标并等待当前操作完成"
+                            })
                             .changed()
                         {
                             let mut next = t.ids.clone();
@@ -355,6 +366,7 @@ impl Desk {
             ui.weak("打开 ELF 并热附着后，从全局变量面板选择通道。");
             return;
         };
+        let connected = self.connected();
         let t = &mut self.traces;
         let mut cmd = None;
         let mut result = None;
@@ -366,7 +378,7 @@ impl Desk {
             };
             if ui
                 .add_enabled(
-                    !self.busy && self.full && !t.ids.is_empty(),
+                    !self.busy && connected && !t.ids.is_empty(),
                     Button::new(label),
                 )
                 .clicked()

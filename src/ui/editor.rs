@@ -15,6 +15,7 @@ struct Row {
 #[derive(Default)]
 pub(super) struct Editor {
     filter: String,
+    live: Option<(u64, Vec<u8>)>,
     focus_filter: bool,
     focus_line: bool,
     selected: Option<usize>,
@@ -32,6 +33,23 @@ pub(super) struct Editor {
 }
 
 impl Editor {
+    pub(super) fn live_assembly(&mut self, at: u64, data: Vec<u8>) {
+        self.request = None;
+        self.file = None;
+        self.selected = None;
+        self.jump = Some(0);
+        self.target = Some(at);
+        self.message = "当前 PC 没有可解码的 Thumb 指令".into();
+        self.rows = match image::disassemble(at, &data) {
+            Ok(code) => code.into_iter().map(asm_row).collect(),
+            Err(e) => {
+                self.message = e.to_string();
+                vec![]
+            }
+        };
+        self.live = Some((at, data));
+    }
+
     pub(super) fn focus_input(&mut self, filter: bool) {
         self.focus_filter = filter;
         self.focus_line = !filter;
@@ -47,8 +65,7 @@ impl Editor {
 
 impl Row {
     fn breakpoint(&self) -> Option<u64> {
-        self.address
-            .filter(|at| !self.asm && (0x0800_0000..0x0820_0000).contains(at) && *at % 2 == 0)
+        self.address.filter(|at| *at % 2 == 0)
     }
 }
 
@@ -78,8 +95,18 @@ fn build(
     let path = &image.files[id];
     let spans = &image.rows[path];
     let filename = local.unwrap_or_else(|| PathBuf::from(path));
-    let source = image::source(&filename)
-        .map_err(|e| anyhow::anyhow!("{}  ·  {e}，请定位源文件", filename.display()))?;
+    let source = match image::source(&filename) {
+        Ok(lines) => lines,
+        Err(e) => {
+            if pc != 0 {
+                let asm = build(image, None, None, false, pc)?;
+                if !asm.is_empty() {
+                    return Ok(asm);
+                }
+            }
+            anyhow::bail!("{}  ·  {e}，请定位源文件", filename.display());
+        }
+    };
     let mut first = BTreeMap::new();
     for &[start, _, line] in spans {
         first.entry(line).or_insert(start);
@@ -120,17 +147,30 @@ impl Desk {
         if file.is_some() {
             self.open(file, None)
         } else {
-            self.editor.message = "ELF 没有源码行表，暂停后可查看 PC 附近的反汇编".into()
+            self.editor.message = "镜像没有源码行表，暂停后可查看 PC 附近的反汇编".into()
         }
     }
     pub(super) fn follow(&mut self, pc: u64) {
         let Some(img) = &self.image else { return };
         let file = img.location(pc).map(|p| p.0);
-        if file.is_some() && file == self.editor.file && self.editor.request.is_some() {
+        if file.is_some()
+            && file == self.editor.file
+            && self.editor.request.is_some()
+            && self.editor.target.is_some()
+        {
             self.editor.target = Some(pc);
             return;
         }
-        if file.is_some() && file == self.editor.file && !self.editor.rows.is_empty() {
+        if file.is_some()
+            && file == self.editor.file
+            && !self.editor.rows.is_empty()
+            && (!self.editor.rows[0].asm
+                || self
+                    .editor
+                    .rows
+                    .iter()
+                    .any(|row| row.address == Some(pc & !1)))
+        {
             self.editor.target = Some(pc);
         } else {
             self.open(file, Some(pc))
@@ -141,6 +181,14 @@ impl Desk {
             return;
         };
         let ed = &mut self.editor;
+        if file.is_none() {
+            if let Some((at, data)) = &ed.live {
+                if Some(*at) == pc {
+                    ed.live_assembly(*at, data.clone());
+                    return;
+                }
+            }
+        }
         ed.file = file;
         ed.rows.clear();
         ed.selected = None;
@@ -149,8 +197,18 @@ impl Desk {
         ed.restore = file
             .and_then(|id| ed.bookmarks.get(&id).copied())
             .or(Some(0.));
+        if file.is_none() && image.is_machine() {
+            ed.request = None;
+            ed.message = "等待目标指令数据…".into();
+            return;
+        }
         ed.message = "正在读取源码与符号…".into();
-        let local = file.and_then(|i| ed.paths.get(&i).cloned());
+        let local = file.map(|i| {
+            ed.paths
+                .entry(i)
+                .or_insert_with(|| image.source_path(i))
+                .clone()
+        });
         let mixed = ed.mixed;
         let (tx, rx) = mpsc::channel();
         ed.request = Some(rx);
@@ -160,7 +218,7 @@ impl Desk {
         });
     }
     pub(super) fn files(&mut self, ui: &mut Ui) {
-        let Some(img) = self.image.clone() else {
+        let Some(img) = self.image.clone().filter(|img| !img.files.is_empty()) else {
             ui.weak("打开带 DWARF 的 ELF 查看源码。");
             return;
         };
@@ -190,7 +248,7 @@ impl Desk {
     }
     pub(super) fn breakpoint_list(&mut self, ui: &mut Ui) {
         if self.breakpoints.is_empty() {
-            ui.weak("点击源码左侧圆点设置硬件断点。");
+            ui.weak("点击源码或汇编左侧圆点设置硬件断点。");
         }
         ScrollArea::both().show(ui, |ui| {
             for at in self.breakpoints.clone() {
@@ -232,9 +290,18 @@ impl Desk {
         let file = self.editor.file;
         ui.horizontal_wrapped(|ui| {
             if let Some(i) = file {
-                let path = &image.files[i];
-                ui.colored_label(BLUE, path.rsplit('/').next().unwrap_or(path))
-                    .on_hover_text(path);
+                let path = self
+                    .editor
+                    .paths
+                    .get(&i)
+                    .cloned()
+                    .unwrap_or_else(|| PathBuf::from(&image.files[i]));
+                let label = path.display().to_string();
+                ui.add(egui::Label::new(RichText::new(&label).color(BLUE)).truncate())
+                    .on_hover_text(label);
+                if !self.editor.rows.is_empty() && self.editor.rows[0].asm {
+                    ui.colored_label(AMBER, "源码未找到，显示汇编");
+                }
                 if ui.checkbox(&mut self.editor.mixed, "内联汇编").changed() {
                     self.open(file, None)
                 }
@@ -270,6 +337,9 @@ impl Desk {
                     }
                 }
             }
+            if file.is_none() {
+                ui.colored_label(BLUE, "Thumb 反汇编");
+            }
             if let Some(at) = pc {
                 if ui.button("跟随 PC").clicked() {
                     self.follow(at)
@@ -279,8 +349,7 @@ impl Desk {
                 }
             }
         });
-        let can_toggle = self.full
-            && !self.busy
+        let can_toggle = !self.busy
             && self.connected()
             && self.confirmation.is_none()
             && !self.toolbar.help_open();

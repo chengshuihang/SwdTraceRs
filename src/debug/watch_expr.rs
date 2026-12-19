@@ -1,5 +1,5 @@
 //! DWARF Watch paths and explicitly requested, verified scalar SRAM edits.
-use super::{encode_hex, read_scalar, within, AXI, D3, DTCM, FLASH};
+use super::{encode_hex, read_scalar, TargetMap};
 use anyhow::{bail, ensure, Context, Result};
 use probe_rs::{Core, Error, MemoryInterface};
 use probe_rs_debug::{
@@ -69,25 +69,19 @@ fn parse(mut src: &str) -> Result<(&str, Vec<Part<'_>>)> {
     Ok((root, parts))
 }
 
-fn watch_readable(at: u64, n: usize) -> bool {
-    [
-        FLASH,
-        DTCM,
-        AXI,
-        0x3000_0000..0x3002_0000,
-        0x3002_0000..0x3004_0000,
-        0x3004_0000..0x3004_8000,
-        D3,
-    ]
-    .into_iter()
-    .any(|r| within(r, at, n))
-}
-
-struct WatchMemory<'a> {
+pub(super) struct WatchMemory<'a> {
+    map: &'a TargetMap,
     core: &'a mut dyn MemoryInterface,
     remaining: usize,
 }
-impl WatchMemory<'_> {
+impl<'a> WatchMemory<'a> {
+    pub(super) fn new(core: &'a mut dyn MemoryInterface, map: &'a TargetMap) -> Self {
+        Self {
+            core,
+            map,
+            remaining: 32768,
+        }
+    }
     fn permit(&mut self, addr: u64, n: usize) -> std::result::Result<(), Error> {
         if n == 0 {
             return Ok(());
@@ -95,7 +89,7 @@ impl WatchMemory<'_> {
         if n > self.remaining {
             return Err(Error::Other("Watch memory read budget exceeded".into()));
         }
-        if !watch_readable(addr, n) {
+        if !self.map.readable(addr, n) {
             return Err(Error::Other(
                 "Watch reads RAM/Flash only; MMIO is not read".into(),
             ));
@@ -186,7 +180,7 @@ fn resolve(
                 // The probe-rs-debug deferred child must agree with the current
                 // pointer value; never reuse a stale pointee after a Watch edit.
                 ensure!(
-                    watch_readable(target, 1),
+                    target != 0 && mem.map.readable(target, 1),
                     "null or non-RAM/Flash pointer; not dereferenced"
                 );
                 info.cache_deferred_variables(cache, mem, &mut v, context)?;
@@ -347,6 +341,7 @@ fn finish_leaf(
 pub(super) fn evaluate(
     info: &DebugInfo,
     index: &scalars::Index,
+    map: &TargetMap,
     core: &mut Core<'_>,
     frames: &mut [StackFrame],
     frame: isize,
@@ -378,10 +373,7 @@ pub(super) fn evaluate(
     } else {
         None
     };
-    let mut mem = WatchMemory {
-        core,
-        remaining: 32768,
-    };
+    let mut mem = WatchMemory::new(core, map);
     let value = evaluate_snapshot(
         info,
         index,
@@ -608,31 +600,19 @@ pub(super) fn scalar_display(kind: Scalar, bytes: &[u8]) -> String {
     }
 }
 
-fn ram_scalar(at: u64, n: usize) -> bool {
-    [
-        DTCM,
-        AXI,
-        0x3000_0000..0x3002_0000,
-        0x3002_0000..0x3004_0000,
-        0x3004_0000..0x3004_8000,
-        D3,
-    ]
-    .into_iter()
-    .any(|r| within(r, at, n))
-        && matches!(n, 1 | 2 | 4 | 8)
-        && at % n as u64 == 0
+fn ram_scalar(map: &TargetMap, at: u64, n: usize) -> bool {
+    matches!(n, 1 | 2 | 4 | 8) && at % n as u64 == 0 && map.writable(at, n)
 }
 
-pub(super) fn verify_cache(core: &mut Core<'_>, at: u64, n: usize) -> Result<()> {
-    if !within(DTCM, at, n) {
-        // An SWD SRAM transaction bypasses the Cortex-M7 D-cache.
-        // Do not flush/invalidate or modify cache state on the user's target.
+pub(super) fn verify_cache(core: &mut Core<'_>, map: &TargetMap, at: u64, n: usize) -> Result<()> {
+    if map.check_dcache(at, n) {
+        // SWD bypasses the core data cache. Never change cache state silently.
         let ccr = core
             .read_word_32(0xe000_ed14)
-            .context("cannot verify Cortex-M7 cache state")?;
+            .context("无法确认数据缓存状态")?;
         ensure!(
             ccr & (1 << 16) == 0,
-            "Cortex-M7 D-cache is enabled; only DTCM Watch values can be edited"
+            "数据缓存已启用，无法安全写入此 RAM 区域。可写入内存映射中明确标识的 TCM"
         );
     }
     Ok(())
@@ -645,6 +625,7 @@ pub(super) struct Write<'a> {
 }
 
 fn edit_resolved(
+    map: &TargetMap,
     core: &mut Core<'_>,
     cache: &mut VariableCache,
     mut v: Variable,
@@ -656,15 +637,15 @@ fn edit_resolved(
     };
     let n = usize::try_from(v.byte_size.context("unknown Watch value size")?)?;
     ensure!(
-        ram_scalar(at, n),
-        "only naturally aligned, on-chip SRAM scalars may be edited"
+        ram_scalar(map, at, n),
+        "只能修改当前芯片可写 RAM 中自然对齐的标量"
     );
     let kind = scalar_type(&v.type_name, n)?;
     let halted = |core: &mut Core<'_>| -> Result<bool> {
         Ok(core.read_word_32(0xe000edf0)? & (1 << 17) != 0)
     };
     ensure!(halted(core)?, "target resumed before Watch read");
-    verify_cache(core, at, n)?;
+    verify_cache(core, map, at, n)?;
     let old = read_scalar(core, at, n)?;
     ensure!(halted(core)?, "target resumed during Watch read");
     let bytes = if let Some(w) = write {
@@ -676,7 +657,7 @@ fn edit_resolved(
         // This command performs exactly one typed scalar write. No retries,
         // automatic resumes, cache maintenance, or writes to a neighboring word.
         ensure!(halted(core)?, "target resumed before Watch write");
-        verify_cache(core, at, n)?;
+        verify_cache(core, map, at, n)?;
         if next != old {
             core.write_8(at, &next)
                 .context("Watch write failed; read state before retrying")?;
@@ -712,6 +693,7 @@ fn edit_resolved(
 pub(super) fn edit(
     info: &DebugInfo,
     index: &scalars::Index,
+    map: &TargetMap,
     core: &mut Core<'_>,
     frames: &mut [StackFrame],
     frame: isize,
@@ -749,17 +731,14 @@ pub(super) fn edit(
             let v = resolve(
                 info,
                 cache,
-                &mut WatchMemory {
-                    core,
-                    remaining: 32768,
-                },
+                &mut WatchMemory::new(core, map),
                 ctx,
                 root,
                 &path,
                 true,
             )?;
             if let Some(v) = v {
-                return edit_resolved(core, cache, v, "local", write);
+                return edit_resolved(map, core, cache, v, "local", write);
             }
         }
         ensure!(
@@ -783,17 +762,14 @@ pub(super) fn edit(
     let v = resolve(
         info,
         &mut cache,
-        &mut WatchMemory {
-            core,
-            remaining: 32768,
-        },
+        &mut WatchMemory::new(core, map),
         ctx,
         root,
         &path,
         true,
     )?
     .with_context(|| format!("DWARF variable not found: {root}"))?;
-    edit_resolved(core, &mut cache, v, "global", write)
+    edit_resolved(map, core, &mut cache, v, "global", write)
 }
 
 #[cfg(test)]
@@ -811,6 +787,7 @@ mod tests {
         assert!(scalar_bytes(Scalar::Unsigned, 8, "18446744073709551616").is_err());
         assert!(scalar_bytes(Scalar::F32, 4, "inf").is_err());
         assert!(scalar_bytes(Scalar::F64, 8, "nan").is_err());
+        let map = TargetMap::for_target(&crate::debug::catalog::resolve("STM32H743VI").unwrap());
         for (address, n) in [
             (0x0800_0000, 4),
             (0x4000_0000, 4),
@@ -818,12 +795,16 @@ mod tests {
             (0x3001_fffe, 4),
             (0x3800_0000, 3),
         ] {
-            assert!(!ram_scalar(address, n));
+            assert!(!ram_scalar(&map, address, n));
         }
-        assert!(ram_scalar(0x2000_0000, 8));
-        assert!(watch_readable(0x0800_0000, 4));
-        assert!(!watch_readable(0x3001_ffff, 2));
-        assert!(!watch_readable(0x4000_0000, 4));
+        let f = TargetMap::for_target(&crate::debug::catalog::resolve("STM32F407VG").unwrap());
+        assert!(ram_scalar(&f, 0x1000_0000, 4));
+        assert!(!ram_scalar(&map, 0x1000_0000, 4));
+        assert!(!ram_scalar(&f, 0x2400_0000, 4));
+        assert!(ram_scalar(&map, 0x2000_0000, 8));
+        assert!(map.readable(0x0800_0000, 4));
+        assert!(!map.readable(0x3001_ffff, 2));
+        assert!(!map.readable(0x4000_0000, 4));
     }
     #[test]
     fn bounded_paths() {

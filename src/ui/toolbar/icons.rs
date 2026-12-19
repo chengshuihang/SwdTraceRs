@@ -23,7 +23,8 @@ fn colors(tool: Tool, enabled: bool) -> (Color, Color, Color) {
     (tool.accent(), rgb(fill), rgb(border))
 }
 
-pub(super) fn button(ui: &mut Ui, tool: Tool, enabled: bool, instruction: bool) -> bool {
+pub(super) fn button(ui: &mut Ui, tool: Tool, desk: &Desk, instruction: bool) -> bool {
+    let enabled = desk.available(tool);
     let (fg, bg, border) = colors(tool, enabled);
     let mut job = LayoutJob::default();
     job.append(
@@ -32,7 +33,7 @@ pub(super) fn button(ui: &mut Ui, tool: Tool, enabled: bool, instruction: bool) 
         TextFormat::simple(FontId::proportional(13.), fg),
     );
     let shortcut = tool.shortcut_text(ui.ctx());
-    if tool.key().modifiers.is_none() {
+    if tool.key().modifiers.is_none() || matches!(tool, Verify) {
         job.append(
             &shortcut,
             6.,
@@ -61,8 +62,14 @@ pub(super) fn button(ui: &mut Ui, tool: Tool, enabled: bool, instruction: bool) 
         if enabled { fg } else { Color::from_gray(105) },
     );
     let hint = format!("{}   ·   {}", tool.hint(instruction), shortcut);
+    let disabled = if matches!(tool, Verify) {
+        desk.verify_blocker()
+            .map(|reason| format!("{hint}\n{reason}"))
+    } else {
+        None
+    };
     r.on_hover_text(&hint)
-        .on_disabled_hover_text(hint)
+        .on_disabled_hover_text(disabled.unwrap_or(hint))
         .clicked()
 }
 

@@ -1,5 +1,8 @@
+mod chip_picker;
 mod editor;
 mod inspect;
+mod peripherals;
+mod program;
 mod toolbar;
 mod traces;
 
@@ -104,6 +107,9 @@ struct Confirm {
 struct Desk {
     worker: Worker,
     toolbar: toolbar::Toolbar,
+    program: Option<program::Dialog>,
+    entry: String,
+    peripherals: peripherals::Panel,
     busy: bool,
     failed: bool,
     probes: Vec<Probe>,
@@ -113,7 +119,8 @@ struct Desk {
     actual: u32,
     state: State,
     epoch: u64,
-    full: bool,
+    target: Arc<TargetMap>,
+    picker: chip_picker::Picker,
     image: Option<Arc<Image>>,
     breakpoints: BTreeSet<u64>,
     editor: editor::Editor,
@@ -137,19 +144,27 @@ impl App {
 
 impl Desk {
     fn new(ctx: &egui::Context) -> Self {
+        let default_chip = "STM32H743VI";
+        let target = Arc::new(TargetMap::for_target(
+            &catalog::resolve(default_chip).expect("bundled default target"),
+        ));
         Self {
             worker: Worker::start(ctx.clone()),
             toolbar: Default::default(),
+            program: None,
+            entry: "main".into(),
+            peripherals: Default::default(),
             busy: false,
             failed: false,
             probes: vec![],
             selected: 0,
-            chip: "STM32H743VI".into(),
+            chip: default_chip.into(),
             speed: 4000,
             actual: 0,
             state: State::Detached,
             epoch: 0,
-            full: false,
+            target,
+            picker: Default::default(),
             image: None,
             breakpoints: BTreeSet::new(),
             editor: Default::default(),
@@ -207,6 +222,7 @@ impl eframe::App for App {
         });
         desk.toolbar.show_shortcuts(ctx);
         desk.confirm_dialog(ctx);
+        desk.program_dialog(ctx, &mut self.dock);
     }
 }
 
@@ -215,7 +231,7 @@ impl Desk {
         self.state != State::Detached
     }
     fn stopped(&self) -> bool {
-        self.full && self.state.halted() && !self.busy
+        self.state.halted() && !self.busy
     }
     fn note(&mut self, color: Color, text: impl Into<String>) {
         if self.log.len() >= 300 {
@@ -282,7 +298,7 @@ impl Desk {
                         self.failed = true;
                         self.busy = false;
                         self.state = State::Detached;
-                        self.full = false;
+
                         self.confirmation = None;
                         self.note(RED, "调试线程已终止，请重新启动程序");
                     }
@@ -298,6 +314,18 @@ impl Desk {
                     self.selected = 0;
                     self.note(MUTED, format!("发现 {} 个探针", self.probes.len()));
                 }
+                Event::InvalidateImage => {
+                    self.image = None;
+                    self.editor = Default::default();
+                    self.inspect.invalidate();
+                    self.traces = Default::default();
+                    self.breakpoints.clear();
+                }
+                Event::Assembly(at, bytes) => {
+                    self.image
+                        .get_or_insert_with(|| Image::machine("目标内存".into()));
+                    self.editor.live_assembly(at, bytes);
+                }
                 Event::Loaded(image) => {
                     self.note(
                         GREEN,
@@ -312,20 +340,19 @@ impl Desk {
                     self.image = Some(image);
                     self.open_first();
                 }
-                Event::Attached(chip, actual, full) => {
-                    self.full = full;
+                Event::Attached(map, actual) => {
+                    self.chip = map.chip.clone();
+                    self.target = map;
                     self.actual = actual;
-                    // Export remains available after disconnect. Start each new session clean.
                     self.traces = Default::default();
+                    self.inspect.invalidate();
                     self.note(
                         GREEN,
                         format!(
-                            "{chip}  {}",
-                            if full {
-                                "已热附着"
-                            } else {
-                                "仅内核控制"
-                            }
+                            "{}  已连接 · {:?} · {} 个可读内存区",
+                            self.chip,
+                            self.target.core_type,
+                            self.target.regions.len()
                         ),
                     );
                 }
@@ -333,11 +360,11 @@ impl Desk {
                     self.epoch = epoch;
                     self.confirmation = None;
                     self.inspect.invalidate();
+                    self.peripherals.value = None;
                     self.traces.stale = true;
                     self.state = state;
                     match &self.state {
                         State::Detached => {
-                            self.full = false;
                             self.breakpoints.clear();
                             self.traces.live = false;
                         }
@@ -351,6 +378,7 @@ impl Desk {
                 Event::Locals(i, rows) => self.inspect.set_frame(i, rows),
                 Event::Memory(at, bytes) => self.inspect.memory(at, bytes),
                 Event::Peripheral(name, at, v) => {
+                    self.peripherals.value = Some((at, v));
                     self.inspect.peripheral_value = format!("{name}   0x{at:08X} = 0x{v:08X}")
                 }
                 Event::Value(expr, v) => {

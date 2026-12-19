@@ -228,9 +228,15 @@ impl<'a, 'b> Layout<'a, 'b> {
         }
         Ok((out, false))
     }
-    fn select(&self, mut t: Ty, mut at: u64, path: &[Part<'_>]) -> Result<(Ty, u64)> {
+    fn select(
+        &self,
+        map: &TargetMap,
+        mut t: Ty,
+        mut at: u64,
+        path: &[Part<'_>],
+    ) -> Result<(Ty, u64)> {
         ensure!(
-            watch_readable(at, t.size),
+            map.readable(at, t.size),
             "object outside approved RAM/Flash"
         );
         for part in path {
@@ -260,7 +266,7 @@ impl<'a, 'b> Layout<'a, 'b> {
         src: &str,
         mem: &mut WatchMemory<'_>,
     ) -> Result<Members> {
-        let (t, at) = self.select(t, at, path)?;
+        let (t, at) = self.select(mem.map, t, at, path)?;
         let (rows, truncated) = self.fields(&t)?;
         let mut members = Vec::new();
         for (name, offset, ty) in rows {
@@ -331,7 +337,7 @@ pub(super) fn evaluate_global(
     if !t.aggregate() {
         return Ok(None);
     }
-    let (t, at) = match layout.select(t, at, path) {
+    let (t, at) = match layout.select(mem.map, t, at, path) {
         Ok(v) => v,
         // Preserve the previous expression evaluator for non-tree selectors
         // such as a bit-field or a member beyond the tree display cap.
@@ -442,6 +448,7 @@ fn snapshot(
 
 pub(crate) fn expand(
     index: &scalars::Index,
+    map: &TargetMap,
     core: &mut dyn MemoryInterface,
     frames: &[StackFrame],
     frame: isize,
@@ -459,6 +466,7 @@ pub(crate) fn expand(
         src,
         scope,
         &mut WatchMemory {
+            map,
             core,
             remaining: LIMIT * 8,
         },

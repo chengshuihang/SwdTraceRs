@@ -128,7 +128,9 @@ pub struct Instruction {
     pub bytes: String,
 }
 
+#[derive(Default)]
 pub struct Image {
+    pub functions: BTreeMap<String, u64>,
     pub path: PathBuf,
     pub has_debug: bool,
     data: Vec<u8>,
@@ -140,21 +142,65 @@ pub struct Image {
     ranges: Vec<(u64, u64, usize, u64)>,
 }
 
+pub(crate) fn arm_elf(data: &[u8]) -> Result<object::File<'_>> {
+    let elf = object::File::parse(data)?;
+    ensure!(
+        elf.format() == object::BinaryFormat::Elf
+            && elf.architecture() == object::Architecture::Arm
+            && !elf.is_64()
+            && elf.is_little_endian()
+            && elf.kind() == object::ObjectKind::Executable,
+        "请选择已链接的 32 位 ARM 小端 ELF / AXF 文件"
+    );
+    Ok(elf)
+}
+
+pub(crate) fn elf_functions(elf: &object::File<'_>) -> BTreeMap<String, u64> {
+    let mut functions = BTreeMap::new();
+    for sym in elf
+        .symbols()
+        .filter(|s| s.is_definition() && s.kind() == object::SymbolKind::Text)
+    {
+        if let Ok(name) = sym.name() {
+            if !name.is_empty() && !name.starts_with('$') {
+                let at = sym.address() & !1;
+                functions
+                    .entry(name.to_owned())
+                    .and_modify(|old| {
+                        if *old != at {
+                            *old = u64::MAX
+                        }
+                    })
+                    .or_insert(at);
+            }
+        }
+    }
+    functions.retain(|_, v| *v != u64::MAX);
+    functions
+}
+
 impl Image {
+    pub fn is_machine(&self) -> bool {
+        self.data.is_empty()
+    }
+    pub fn machine(path: PathBuf) -> Arc<Self> {
+        Arc::new(Self {
+            path,
+            ..Default::default()
+        })
+    }
     pub fn load(path: PathBuf) -> Result<(Arc<Self>, crate::debug::Symbols)> {
         ensure!(
             fs::metadata(&path)?.len() <= 512 * 1024 * 1024,
             "ELF too large"
         );
         let data = fs::read(&path)?;
-        let elf = object::File::parse(data.as_slice())?;
-        ensure!(
-            elf.format() == object::BinaryFormat::Elf
-                && elf.architecture() == object::Architecture::Arm
-                && elf.is_little_endian()
-                && elf.kind() == object::ObjectKind::Executable,
-            "请选择已链接的 ARM 小端 ELF / AXF 文件"
-        );
+        Self::from_elf(path, data)
+    }
+
+    pub fn from_elf(path: PathBuf, data: Vec<u8>) -> Result<(Arc<Self>, crate::debug::Symbols)> {
+        let elf = arm_elf(&data)?;
+        let functions = elf_functions(&elf);
         let rows = lines(&elf)?;
         let files: Vec<_> = rows.keys().cloned().collect();
         let mut ranges = Vec::new();
@@ -174,6 +220,7 @@ impl Image {
                 path,
                 data,
                 markers,
+                functions,
                 rows,
                 files,
                 globals,
@@ -182,6 +229,10 @@ impl Image {
             }),
             symbols,
         ))
+    }
+
+    pub fn source_path(&self, id: usize) -> PathBuf {
+        resolve_source(&self.path, Path::new(&self.files[id]))
     }
 
     pub fn location(&self, pc: u64) -> Option<(usize, u64)> {
@@ -195,6 +246,9 @@ impl Image {
         &self,
         spans: impl IntoIterator<Item = [u64; 3]>,
     ) -> Result<Vec<Instruction>> {
+        if self.data.is_empty() {
+            return Ok(vec![]);
+        }
         let elf = object::File::parse(self.data.as_slice())?;
         let cs = Capstone::new()
             .arm()
@@ -262,6 +316,73 @@ impl Image {
     }
 }
 
+// Resolve moved build trees by preferring the longest matching DWARF suffix.
+fn resolve_source(elf: &Path, original: &Path) -> PathBuf {
+    if original.is_absolute() && original.is_file() {
+        return original.to_owned();
+    }
+    let roots: Vec<_> = elf
+        .ancestors()
+        .skip(1)
+        .take(5)
+        .filter(|dir| dir.parent().is_some())
+        .collect();
+    if original.is_relative() {
+        for root in &roots {
+            let path = root.join(original);
+            if path.is_file() {
+                return path;
+            }
+        }
+    }
+    let parts: Vec<_> = original
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(p) => Some(p),
+            _ => None,
+        })
+        .collect();
+    for i in parts.len().saturating_sub(10)..parts.len() {
+        let tail: PathBuf = parts[i..].iter().collect();
+        for root in &roots {
+            let path = root.join(&tail);
+            if path.is_file() {
+                return path;
+            }
+        }
+    }
+    original.to_owned()
+}
+
+pub fn disassemble(pc: u64, data: &[u8]) -> Result<Vec<Instruction>> {
+    let cs = Capstone::new()
+        .arm()
+        .mode(arch::arm::ArchMode::Thumb)
+        .build()
+        .map_err(|e| anyhow::anyhow!("Thumb decoder: {e}"))?;
+    let ins = cs
+        .disasm_all(data, pc)
+        .map_err(|e| anyhow::anyhow!("反汇编失败 {e}"))?;
+    Ok(ins
+        .iter()
+        .map(|i| Instruction {
+            address: i.address(),
+            line: 0,
+            text: format!(
+                "{} {}",
+                i.mnemonic().unwrap_or_default(),
+                i.op_str().unwrap_or_default()
+            ),
+            bytes: i
+                .bytes()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<Vec<_>>()
+                .join(" "),
+        })
+        .collect())
+}
+
 pub fn source(path: &Path) -> Result<Vec<String>> {
     ensure!(
         fs::metadata(path)?.len() <= 4 * 1024 * 1024,
@@ -278,6 +399,20 @@ pub fn source(path: &Path) -> Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn moved_sources_and_live_thumb() -> Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let file = resolve_source(
+            &root.join("target/debug/app.elf"),
+            Path::new("old/build/src/main.rs"),
+        );
+        assert_eq!(file, root.join("src/main.rs"));
+        let ins = disassemble(0x8004000, &[0, 0xbf, 0x70, 0x47])?;
+        assert_eq!(ins.len(), 2);
+        assert_eq!(ins[1].address, 0x8004002);
+        assert!(ins[1].text.contains("bx"));
+        Ok(())
+    }
     #[test]
     fn paths_and_mapping_symbols() {
         assert_eq!(full("E:\\fw", "src\\a.c"), "E:/fw/src/a.c");
