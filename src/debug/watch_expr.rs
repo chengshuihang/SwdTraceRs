@@ -425,6 +425,9 @@ fn evaluate_snapshot(
         if let Some(value) = members::evaluate_global(index, root, path, display, mem)? {
             return Ok(value);
         }
+        // Building probe-rs-debug's static cache expands every compilation unit.
+        // A name no unit declares cannot resolve, so reject it before that cost.
+        ensure!(index.has_static(root), "DWARF variable not found: {root}");
         let v = resolve(info, globals, mem, global_context, root, path, false)?
             .with_context(|| format!("DWARF variable not found: {root}"))?;
         leaf(v, globals, mem, fresh, display)
@@ -758,6 +761,7 @@ pub(super) fn edit(
         frame_base: None,
         canonical_frame_address: None,
     };
+    ensure!(index.has_static(root), "DWARF variable not found: {root}");
     let mut cache = info.create_static_scope_cache();
     let v = resolve(
         info,

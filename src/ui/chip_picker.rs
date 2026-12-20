@@ -29,12 +29,15 @@ impl Desk {
                 let search = ui.add(
                     egui::TextEdit::singleline(&mut picker.query)
                         .desired_width(f32::INFINITY)
-                        .hint_text("搜索型号或封装，例如 F407、H743VI、nRF52"),
+                        .hint_text("搜索型号或封装，例如 F407、H743VI、nRF52")
+                        .return_key(None::<egui::KeyboardShortcut>),
                 );
                 if opening {
                     search.request_focus();
                 }
-                let enter = search.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let enter = search.has_focus()
+                    && !ime_committing(ui)
+                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 let query = picker.query.trim().to_ascii_lowercase();
                 let groups = catalog::targets();
                 ui.horizontal_top(|ui| {

@@ -2837,6 +2837,8 @@ dependencies = [
 [[package]]
 name = "probe-rs"
 version = "0.27.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "463a5868abaecef1a2a586131e7af86b5c33e0cde58567e1c557da78bbf27469"
 dependencies = [
  "anyhow",
  "async-io",

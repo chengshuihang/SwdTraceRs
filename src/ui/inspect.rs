@@ -117,7 +117,9 @@ impl Desk {
         });
     }
     pub(super) fn expressions(&mut self, ui: &mut Ui) {
-        let ready = self.stopped() && self.image.is_some();
+        // Keep the field editable while a command is in flight so focus is not dropped.
+        let editable = self.state.halted() && self.image.is_some();
+        let ready = editable && !self.busy;
         let s = &mut self.inspect;
         let frame = if s.stack.is_empty() {
             -1
@@ -126,23 +128,27 @@ impl Desk {
         };
         let mut action = None;
         let mut write = None;
-        ui.add_enabled_ui(ready, |ui| {
-            let r = ui.add(
-                egui::TextEdit::singleline(&mut s.expr).hint_text("变量、对象成员或算术表达式"),
-            );
-            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            ui.horizontal_wrapped(|ui| {
-                let expr = s.expr.trim().to_owned();
-                if ui.button("求值").clicked() || enter {
-                    action = Some(Action::Evaluate(frame, expr.clone()))
-                }
-                if ui.button("展开").clicked() {
-                    action = Some(Action::Expand(frame, expr.clone()))
-                }
-                if ui.button("准备修改").clicked() {
-                    action = Some(Action::Prepare(frame, expr))
-                }
-            });
+        let r = ui.add_enabled(
+            editable,
+            egui::TextEdit::singleline(&mut s.expr)
+                .hint_text("变量、对象成员或算术表达式")
+                // Handle Enter here so IME confirmation neither submits nor drops focus.
+                .return_key(None::<egui::KeyboardShortcut>),
+        );
+        let enter = r.has_focus()
+            && !ime_committing(ui)
+            && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        ui.horizontal_wrapped(|ui| {
+            let expr = s.expr.trim().to_owned();
+            if ui.add_enabled(ready, Button::new("求值")).clicked() || (enter && ready) {
+                action = Some(Action::Evaluate(frame, expr.clone()))
+            }
+            if ui.add_enabled(ready, Button::new("展开")).clicked() {
+                action = Some(Action::Expand(frame, expr.clone()))
+            }
+            if ui.add_enabled(ready, Button::new("准备修改")).clicked() {
+                action = Some(Action::Prepare(frame, expr))
+            }
         });
         if let Some((_, expr, old, input)) = &mut s.edit {
             ui.colored_label(

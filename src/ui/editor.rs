@@ -314,13 +314,16 @@ impl Desk {
                 let field = ui.add(
                     egui::TextEdit::singleline(&mut self.editor.goto)
                         .desired_width(55.)
-                        .hint_text("行号"),
+                        .hint_text("行号")
+                        .return_key(None::<egui::KeyboardShortcut>),
                 );
                 if std::mem::take(&mut self.editor.focus_line) {
                     self.editor.goto.clear();
                     field.request_focus();
                 }
-                let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let enter = field.has_focus()
+                    && !ime_committing(ui)
+                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if ui
                     .button("跳转")
                     .on_hover_text("跳转到行   Ctrl+L")

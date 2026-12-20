@@ -4,7 +4,10 @@ use super::Scalar;
 use anyhow::{ensure, Result};
 use gimli::{self as g, AttributeValue as A, DwarfSections, EndianSlice, LittleEndian, SectionId};
 use object::{Object, ObjectSection, ObjectSymbol, SectionKind, SymbolKind};
-use std::{borrow::Cow, collections::HashMap};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+};
 
 type Reader<'a> = EndianSlice<'a, LittleEndian>;
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -22,11 +25,16 @@ pub(crate) struct Index {
     pub(super) sections: Option<DwarfSections<Vec<u8>>>,
     // Single linked objects with matching absolute DWARF locations.
     pub(super) objects: HashMap<String, Option<(g::DebugInfoOffset, g::UnitOffset, u64, usize)>>,
+    // Names reachable from probe-rs-debug's static scope (unit root + namespaces).
+    static_names: HashSet<String>,
 }
 
 impl Index {
     pub(super) fn get(&self, root: &str) -> Option<&Entry> {
         self.scalar.get(root)
+    }
+    pub(super) fn has_static(&self, root: &str) -> bool {
+        self.static_names.contains(root)
     }
     pub(crate) fn globals(&self) -> Vec<crate::debug::Global> {
         let mut entries: Vec<_> = self
@@ -121,6 +129,32 @@ fn entry<'a>(
     None
 }
 
+// Names can live on a specification/origin DIE instead of the definition.
+fn static_name<'a>(
+    dw: &g::Dwarf<Reader<'a>>,
+    unit: &g::Unit<Reader<'a>>,
+    die: &g::DebuggingInformationEntry<'_, '_, Reader<'a>>,
+) -> Option<String> {
+    let name = |entry: &g::DebuggingInformationEntry<'_, '_, Reader<'a>>| -> Option<String> {
+        let attr = entry.attr_value(g::DW_AT_name).ok()??;
+        let text = dw.attr_string(unit, attr).ok()?.to_string().ok()?;
+        Some(text.to_owned())
+    };
+    if let Some(name) = name(die) {
+        return Some(name);
+    }
+    for at in [g::DW_AT_specification, g::DW_AT_abstract_origin] {
+        if let Ok(Some(A::UnitRef(offset))) = die.attr_value(at) {
+            if let Ok(other) = unit.entry(offset) {
+                if let Some(name) = name(&other) {
+                    return Some(name);
+                }
+            }
+        }
+    }
+    None
+}
+
 pub(crate) fn build(bytes: &[u8]) -> Result<Index> {
     let elf = object::File::parse(bytes)?;
     ensure!(
@@ -169,13 +203,32 @@ pub(crate) fn build(bytes: &[u8]) -> Result<Index> {
     let mut units = dw.units();
     let mut entries = HashMap::new();
     let mut objects = HashMap::new();
+    let mut static_names = HashSet::new();
+    let mut ancestors: Vec<g::DwTag> = Vec::new();
     while let Some(header) = units.next()? {
         let unit = dw.unit(header)?;
         let mut iter = unit.entries();
         let mut depth = 0;
         while let Some((delta, die)) = iter.next_dfs()? {
             depth += delta;
-            if depth != 1 || die.tag() != g::DW_TAG_variable {
+            let tag = die.tag();
+            // Mirror probe-rs-debug's static scope: unit children and namespaces only.
+            let static_scope = if depth >= 1 {
+                ancestors.truncate(depth as usize - 1);
+                ancestors.iter().all(|t| *t == g::DW_TAG_namespace)
+            } else {
+                ancestors.clear();
+                false
+            };
+            if depth >= 1 {
+                ancestors.push(tag);
+            }
+            if static_scope && tag == g::DW_TAG_variable {
+                if let Some(name) = static_name(&dw, &unit, die) {
+                    static_names.insert(name);
+                }
+            }
+            if depth != 1 || tag != g::DW_TAG_variable {
                 continue;
             }
             let Some(attr) = die.attr_value(g::DW_AT_name)? else {
@@ -224,5 +277,6 @@ pub(crate) fn build(bytes: &[u8]) -> Result<Index> {
             .collect(),
         sections: Some(sections),
         objects,
+        static_names,
     })
 }

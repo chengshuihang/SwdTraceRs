@@ -15,7 +15,3 @@ probe-rs-debug = "=0.27.0"
 gimli = "0.31.1"
 object = "0.36.7"
 capstone = { version = "=0.13.0", default-features = false, features = ["std", "full"] }
-
-# Keep probe-rs-debug and the session owner on the same native driver.
-[patch.crates-io]
-probe-rs = { path = "vendor/probe-rs" }

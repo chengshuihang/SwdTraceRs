@@ -6,6 +6,7 @@ mod icons;
 pub(super) struct Toolbar {
     instruction: bool,
     help: bool,
+    about: bool,
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -193,7 +194,7 @@ fn pressed(ctx: &egui::Context) -> Option<Tool> {
 
 impl Toolbar {
     pub(super) fn help_open(&self) -> bool {
-        self.help
+        self.help || self.about
     }
     pub(super) fn show_shortcuts(&mut self, ctx: &egui::Context) {
         if !self.help {
@@ -235,6 +236,52 @@ impl Toolbar {
                     });
             });
     }
+    pub(super) fn show_about(&mut self, ctx: &egui::Context) {
+        if !self.about {
+            return;
+        }
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.about = false;
+            return;
+        }
+        egui::Window::new("关于 SwdTrace")
+            .open(&mut self.about)
+            .resizable(false)
+            .collapsible(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0., 0.])
+            .show(ctx, |ui| {
+                ui.heading(concat!("SwdTrace v", env!("CARGO_PKG_VERSION")));
+                ui.weak("单核 Cortex-M SWD 调试器");
+                ui.add_space(6.);
+                ui.separator();
+                egui::Grid::new("about-components")
+                    .striped(true)
+                    .spacing([20., 6.])
+                    .show(ui, |ui| {
+                        for (name, version) in [
+                            ("probe-rs", "0.27.0 (vendored)"),
+                            ("probe-rs-debug", "0.27.0"),
+                            ("eframe / egui", "0.31.1"),
+                            ("egui_dock", "0.16.0"),
+                            ("capstone", "0.13.0"),
+                            ("svd-parser", "0.14.10"),
+                            ("gimli", "0.31.1"),
+                            ("object", "0.36.7"),
+                            ("rfd", "0.15.4"),
+                            ("anyhow", "1"),
+                        ] {
+                            ui.label(name);
+                            ui.monospace(version);
+                            ui.end_row();
+                        }
+                    });
+                ui.separator();
+                ui.weak(
+                    "界面字体 JetBrains Mono 依据 SIL Open Font License 1.1 分发（assets/OFL.txt）。",
+                );
+                ui.weak("其它第三方组件遵循各自的许可证。");
+            });
+    }
 }
 
 fn pick_elf() -> Option<PathBuf> {
@@ -261,6 +308,8 @@ impl Desk {
             Some("请先处理当前确认窗口")
         } else if self.toolbar.help {
             Some("请先关闭快捷键一览")
+        } else if self.toolbar.about {
+            Some("请先关闭关于窗口")
         } else if self.failed {
             Some("调试线程不可用")
         } else if self.busy {
@@ -279,7 +328,9 @@ impl Desk {
     }
 
     fn available(&self, tool: Tool) -> bool {
-        if self.confirmation.is_some() || (self.toolbar.help && tool != Help) {
+        if self.confirmation.is_some()
+            || ((self.toolbar.help || self.toolbar.about) && tool != Help)
+        {
             return false;
         }
         if matches!(tool, Flash | Layout | Help) {
@@ -440,7 +491,26 @@ impl Desk {
             ui.separator();
             button(self, ui, Open, &mut action);
             button(self, ui, Layout, &mut action);
-            button(self, ui, Help, &mut action);
+            let mut open_help = false;
+            let mut open_about = false;
+            ui.menu_button(RichText::new("帮助").color(MUTED), |ui| {
+                if ui.button("快捷键一览").clicked() {
+                    open_help = true;
+                    ui.close_menu();
+                }
+                if ui.button("关于 SwdTrace").clicked() {
+                    open_about = true;
+                    ui.close_menu();
+                }
+            })
+            .response
+            .on_hover_text("快捷键与版本信息");
+            if open_help {
+                self.toolbar.help = true;
+            }
+            if open_about {
+                self.toolbar.about = true;
+            }
             if let Some(img) = &self.image {
                 let name = img.path.file_name().unwrap_or_default().to_string_lossy();
                 ui.add(egui::Label::new(RichText::new(&*name).color(MUTED)).truncate())
@@ -526,6 +596,20 @@ mod tests {
             shortcut(&key_event(Key::F11, Modifiers::SHIFT, false)),
             Some(Flash)
         );
+    }
+
+    #[test]
+    fn about_window_blocks_tools_like_shortcuts() {
+        let mut desk = Desk::new(&egui::Context::default());
+        assert!(!desk.toolbar.help_open());
+        assert!(desk.available(Layout));
+        desk.toolbar.about = true;
+        assert!(desk.toolbar.help_open());
+        assert!(!desk.available(Layout));
+        assert!(desk.available(Help));
+        desk.toolbar.about = false;
+        assert!(!desk.toolbar.help_open());
+        assert!(desk.available(Layout));
     }
 
     #[test]

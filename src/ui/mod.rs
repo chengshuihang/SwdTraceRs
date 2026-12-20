@@ -23,6 +23,17 @@ const AMBER: Color = Color::from_rgb(251, 191, 36);
 const MUTED: Color = Color::from_rgb(153, 163, 178);
 const CANVAS: Color = Color::from_rgb(10, 14, 18);
 
+// While an IME is composing, Enter confirms the composition instead of the field.
+pub(super) fn ime_committing(ui: &Ui) -> bool {
+    ui.input(|i| {
+        i.events.iter().any(|event| match event {
+            egui::Event::Ime(egui::ImeEvent::Preedit(text)) => !text.is_empty(),
+            egui::Event::Ime(egui::ImeEvent::Commit(_)) => true,
+            _ => false,
+        })
+    })
+}
+
 fn theme(ctx: &egui::Context) {
     use egui::{FontData, FontDefinitions, FontFamily};
     let mut fonts = FontDefinitions::default();
@@ -221,6 +232,7 @@ impl eframe::App for App {
                 .show_inside(ui, desk);
         });
         desk.toolbar.show_shortcuts(ctx);
+        desk.toolbar.show_about(ctx);
         desk.confirm_dialog(ctx);
         desk.program_dialog(ctx, &mut self.dock);
     }
@@ -447,5 +459,38 @@ impl TabViewer for Desk {
                 });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ime_traffic_is_detected_for_enter_handling() {
+        let ctx = egui::Context::default();
+        let run = |events: Vec<egui::Event>| {
+            let mut busy = None;
+            let input = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    busy = Some(ime_committing(ui));
+                });
+            });
+            busy.unwrap()
+        };
+        assert!(!run(vec![]));
+        assert!(run(vec![egui::Event::Ime(egui::ImeEvent::Commit(
+            "uw".into()
+        ))]));
+        assert!(run(vec![egui::Event::Ime(egui::ImeEvent::Preedit(
+            "u".into()
+        ))]));
+        assert!(!run(vec![egui::Event::Ime(egui::ImeEvent::Preedit(
+            String::new()
+        ))]));
     }
 }
