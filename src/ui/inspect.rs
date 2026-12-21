@@ -15,8 +15,6 @@ pub(super) struct Inspector {
     count: usize,
     bytes: Option<(u64, Vec<u8>)>,
     replacement: String,
-    peripheral: String,
-    pub peripheral_value: String,
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -30,7 +28,6 @@ impl Inspector {
         self.set_frame(0, vec![]);
         self.bytes = None;
         self.replacement.clear();
-        self.peripheral_value.clear();
     }
     pub fn set_frame(&mut self, i: usize, rows: Variables) {
         self.frame = i;
@@ -345,35 +342,6 @@ impl Desk {
     }
 
     pub(super) fn peripheral(&mut self, ui: &mut Ui) {
-        if self.svd_panel(ui) {
-            return;
-        }
-        if !self.target.builtin_gpio() {
-            ui.weak("请导入该芯片的 CMSIS-SVD 文件。");
-            return;
-        }
-        let ready = self.stopped();
-        let name = &mut self.inspect.peripheral;
-        if name.is_empty() {
-            *name = "RCC.AHB4ENR".to_owned();
-        }
-        ComboBox::from_id_salt("gpio")
-            .selected_text(name.clone())
-            .show_ui(ui, |ui| {
-                ui.selectable_value(name, "RCC.AHB4ENR".into(), "RCC.AHB4ENR");
-                for port in 'A'..='E' {
-                    for reg in ["MODER", "OTYPER", "OSPEEDR", "PUPDR"] {
-                        let key = format!("GPIO{port}.{reg}");
-                        ui.selectable_value(name, key.clone(), key);
-                    }
-                }
-            });
-        let selected = name.clone();
-        if ui.add_enabled(ready, Button::new("读取寄存器")).clicked() {
-            self.inspect.peripheral_value.clear();
-            self.act(Action::Peripheral(selected))
-        }
-        ui.monospace(&self.inspect.peripheral_value);
-        ui.weak("仅手动读取。GPIO 时钟关闭时跳过访问。");
+        self.svd_panel(ui);
     }
 }

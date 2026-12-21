@@ -139,7 +139,7 @@ impl Desk {
                     self.target = Arc::new(TargetMap::for_target(&target));
                     self.inspect = Default::default();
                     self.traces = Default::default();
-                    self.peripherals.value = None;
+                    self.peripherals.on_chip_changed();
                     self.note(
                         BLUE,
                         format!(

@@ -318,7 +318,13 @@ impl Desk {
                 }
             };
             match ev {
-                Event::Done => self.busy = false,
+                Event::Done => {
+                    self.busy = false;
+                    let builtin = self.target.builtin_gpio();
+                    if let Some(action) = self.peripherals.take_auto_action(&self.chip, builtin) {
+                        self.act(action);
+                    }
+                }
                 Event::Error(msg) => self.note(RED, msg),
                 Event::Notice(msg) => self.note(BLUE, msg),
                 Event::Probes(probes) => {
@@ -358,6 +364,7 @@ impl Desk {
                     self.actual = actual;
                     self.traces = Default::default();
                     self.inspect.invalidate();
+                    self.peripherals.reset_session();
                     self.note(
                         GREEN,
                         format!(
@@ -372,7 +379,8 @@ impl Desk {
                     self.epoch = epoch;
                     self.confirmation = None;
                     self.inspect.invalidate();
-                    self.peripherals.value = None;
+                    let halted = state.halted();
+                    self.peripherals.on_state(halted);
                     self.traces.stale = true;
                     self.state = state;
                     match &self.state {
@@ -389,10 +397,7 @@ impl Desk {
                 Event::Stack(rows) => self.inspect.stack = rows,
                 Event::Locals(i, rows) => self.inspect.set_frame(i, rows),
                 Event::Memory(at, bytes) => self.inspect.memory(at, bytes),
-                Event::Peripheral(name, at, v) => {
-                    self.peripherals.value = Some((at, v));
-                    self.inspect.peripheral_value = format!("{name}   0x{at:08X} = 0x{v:08X}")
-                }
+                Event::Peripherals(values) => self.peripherals.apply(values),
                 Event::Value(expr, v) => {
                     self.inspect.values.insert(expr, v);
                 }

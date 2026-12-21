@@ -467,9 +467,15 @@ impl Engine {
                 core.run()?;
                 None
             }
-            Action::SvdRead(reg) => {
-                let v = reg.read(&mut core)?;
-                Some(Event::Peripheral(reg.name, reg.address, v))
+            Action::SvdReadBatch(regs) => {
+                let results = svd::read_batch(&regs, &mut core)
+                    .into_iter()
+                    .map(|(key, value)| PeripheralValue {
+                        key,
+                        value: value.map_err(|e| format!("{e:#}")),
+                    })
+                    .collect();
+                Some(Event::Peripherals(results))
             }
             Action::Step(mode) => {
                 let temporary = match mode {
@@ -501,10 +507,18 @@ impl Engine {
                 inspection::write_memory(&dev.map, &mut core, at, &data, &old)?;
                 Some(Event::Notice(format!("0x{at:08X} 写入已读回验证")))
             }
-            Action::Peripheral(name) => {
+            Action::Peripheral(names) => {
                 ensure!(dev.map.builtin_gpio(), "请导入当前芯片的 SVD");
-                let (at, v) = inspection::peripheral(&mut core, &name)?;
-                Some(Event::Peripheral(name, at, v))
+                let results = names
+                    .into_iter()
+                    .map(|name| {
+                        let value = inspection::peripheral(&mut core, &name)
+                            .map(|(_, v)| v)
+                            .map_err(|e| format!("{e:#}"));
+                        PeripheralValue { key: name, value }
+                    })
+                    .collect();
+                Some(Event::Peripherals(results))
             }
             Action::Evaluate(i, expr) => {
                 let s = self.symbols.as_ref().context("缺少 ELF")?;

@@ -177,13 +177,19 @@ pub enum Action {
     Frame(usize),
     ReadMemory(u64, usize),
     WriteMemory(u64, String, String),
-    Peripheral(String),
-    SvdRead(svd::Register),
+    Peripheral(Vec<String>),
+    SvdReadBatch(Vec<svd::Register>),
     Evaluate(isize, String),
     Expand(isize, String),
     Prepare(isize, String),
     Write(isize, String, Editable, String),
     Verify(PathBuf),
+}
+
+#[derive(Clone, Debug)]
+pub struct PeripheralValue {
+    pub key: String,
+    pub value: Result<u32, String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -219,7 +225,7 @@ pub enum Event {
     Stack(Vec<Frame>),
     Locals(usize, Variables),
     Memory(u64, Vec<u8>),
-    Peripheral(String, u64, u32),
+    Peripherals(Vec<PeripheralValue>),
     Value(String, Value),
     Members(String, Members),
     Prepared(isize, String, Editable),
