@@ -166,6 +166,9 @@ pub enum Command {
     Halt,
     Breakpoint(u64, bool),
     Watch(Vec<usize>, bool, u32),
+    RttAttach(Option<u64>),
+    RttDetach,
+    RttSend(usize, Vec<u8>),
     // A delayed click must never resume, step or write at a subsequent stop.
     Stopped(u64, Action),
 }
@@ -190,6 +193,13 @@ pub enum Action {
 pub struct PeripheralValue {
     pub key: String,
     pub value: Result<u32, String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RttChannelInfo {
+    pub number: usize,
+    pub name: Option<String>,
+    pub size: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -235,6 +245,17 @@ pub enum Event {
         values: Vec<Vec<u8>>,
         running: bool,
     },
+    RttAttached {
+        ptr: u64,
+        up: Vec<RttChannelInfo>,
+        down: Vec<RttChannelInfo>,
+    },
+    RttDetached,
+    RttData {
+        channel: usize,
+        data: Vec<u8>,
+    },
+    RttError(String),
     Notice(String),
     Error(String),
     Done,

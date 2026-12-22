@@ -3,6 +3,7 @@ mod editor;
 mod inspect;
 mod peripherals;
 mod program;
+mod rtt;
 mod toolbar;
 mod traces;
 
@@ -92,6 +93,7 @@ enum Tab {
     Memory,
     Peripheral,
     Log,
+    Rtt,
 }
 
 fn layout() -> DockState<Tab> {
@@ -101,7 +103,7 @@ fn layout() -> DockState<Tab> {
     let [_, center] = tree.split_right(NodeIndex::root(), 0.17, vec![Source]);
     let [center, right] = tree.split_right(center, 0.70, vec![Globals, Expressions]);
     tree.split_below(right, 0.52, vec![Registers, Stack, Locals, Peripheral]);
-    tree.split_below(center, 0.65, vec![Plot, Memory, Log]);
+    tree.split_below(center, 0.65, vec![Plot, Memory, Log, Rtt]);
     dock
 }
 
@@ -115,12 +117,19 @@ struct Confirm {
     action: Action,
 }
 
+enum RttPending {
+    Scan(Option<u64>),
+    Connect(Option<u64>),
+}
+
 struct Desk {
     worker: Worker,
     toolbar: toolbar::Toolbar,
     program: Option<program::Dialog>,
     entry: String,
     peripherals: peripherals::Panel,
+    rtt: rtt::Panel,
+    rtt_pending: Option<RttPending>,
     busy: bool,
     failed: bool,
     probes: Vec<Probe>,
@@ -165,6 +174,8 @@ impl Desk {
             program: None,
             entry: "main".into(),
             peripherals: Default::default(),
+            rtt: Default::default(),
+            rtt_pending: None,
             busy: false,
             failed: false,
             probes: vec![],
@@ -264,6 +275,38 @@ impl Desk {
     fn act(&mut self, action: Action) {
         self.submit(Command::Stopped(self.epoch, action))
     }
+    // One-click RTT start: scan if needed, hot-attach, then attach RTT.
+    fn advance_rtt_start(&mut self) -> bool {
+        match self.rtt_pending.take() {
+            Some(RttPending::Scan(addr)) => {
+                if self.probes.is_empty() {
+                    self.note(RED, "未发现可用探针，无法启动 RTT");
+                    false
+                } else if self.chip.trim().is_empty() {
+                    self.note(RED, "请先选择目标芯片，无法启动 RTT");
+                    false
+                } else {
+                    self.rtt_pending = Some(RttPending::Connect(addr));
+                    self.submit(Command::Attach(
+                        self.probes[self.selected].clone(),
+                        self.chip.trim().to_owned(),
+                        self.speed,
+                    ));
+                    true
+                }
+            }
+            Some(RttPending::Connect(addr)) => {
+                if self.connected() {
+                    self.submit(Command::RttAttach(addr));
+                    true
+                } else {
+                    self.note(RED, "连接目标失败，无法启动 RTT");
+                    false
+                }
+            }
+            None => false,
+        }
+    }
     fn confirm(&mut self, text: String, action: Action) {
         if self.confirmation.is_none() {
             self.confirmation = Some(Confirm {
@@ -320,9 +363,13 @@ impl Desk {
             match ev {
                 Event::Done => {
                     self.busy = false;
-                    let builtin = self.target.builtin_gpio();
-                    if let Some(action) = self.peripherals.take_auto_action(&self.chip, builtin) {
-                        self.act(action);
+                    if !self.advance_rtt_start() {
+                        let builtin = self.target.builtin_gpio();
+                        if let Some(action) =
+                            self.peripherals.take_auto_action(&self.chip, builtin)
+                        {
+                            self.act(action);
+                        }
                     }
                 }
                 Event::Error(msg) => self.note(RED, msg),
@@ -365,6 +412,7 @@ impl Desk {
                     self.traces = Default::default();
                     self.inspect.invalidate();
                     self.peripherals.reset_session();
+                    self.rtt.reset_session();
                     self.note(
                         GREEN,
                         format!(
@@ -387,6 +435,7 @@ impl Desk {
                         State::Detached => {
                             self.breakpoints.clear();
                             self.traces.live = false;
+                            self.rtt.on_detached();
                         }
                         State::Halted { pc, .. } => self.follow(u64::from(*pc)),
                         _ => {}
@@ -413,6 +462,15 @@ impl Desk {
                         self.traces.push(img, time, values, running)
                     }
                 }
+                Event::RttAttached { ptr, up, down } => {
+                    self.rtt.on_attached(ptr, up, down);
+                }
+                Event::RttDetached => self.rtt.on_detached(),
+                Event::RttData { channel, data } => self.rtt.push(channel, &data),
+                Event::RttError(msg) => {
+                    self.note(RED, msg.clone());
+                    self.rtt.set_error(msg);
+                }
             }
         }
     }
@@ -435,6 +493,7 @@ impl TabViewer for Desk {
             Memory => "内存",
             Peripheral => "外设",
             Log => "日志",
+            Rtt => "RTT 日志",
         }
         .into()
     }
@@ -463,6 +522,7 @@ impl TabViewer for Desk {
                     }
                 });
             }
+            Rtt => self.rtt_panel(ui),
         }
     }
 }

@@ -259,7 +259,7 @@ impl Toolbar {
                     .spacing([20., 6.])
                     .show(ui, |ui| {
                         for (name, version) in [
-                            ("probe-rs", "0.27.0 (vendored)"),
+                            ("probe-rs", "0.27.0"),
                             ("probe-rs-debug", "0.27.0"),
                             ("eframe / egui", "0.31.1"),
                             ("egui_dock", "0.16.0"),

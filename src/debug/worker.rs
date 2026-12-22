@@ -1,7 +1,12 @@
 use super::*;
 mod program;
 use probe_rs::flashing::DownloadOptions;
+use probe_rs::rtt::{Rtt, ScanRegion};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
+
+const RTT_POLL_MS: u64 = 50;
+const RTT_CHUNK: usize = 4096;
+const RTT_MAX_PER_POLL: usize = 16 * 1024;
 
 pub struct Worker {
     commands: Option<SyncSender<Command>>,
@@ -28,6 +33,8 @@ impl Worker {
                 interval: 30,
                 step_hit: None,
                 force_assembly: false,
+                rtt: None,
+                rtt_next: Instant::now(),
             };
             engine.run(rx);
         });
@@ -69,6 +76,8 @@ struct Engine {
     interval: u32,
     step_hit: Option<u32>,
     force_assembly: bool,
+    rtt: Option<Rtt>,
+    rtt_next: Instant,
 }
 
 impl Engine {
@@ -85,11 +94,14 @@ impl Engine {
         let mut next_sample = Instant::now();
         loop {
             let sampling = self.live && self.state == State::Running;
-            let deadline = if sampling {
+            let mut deadline = if sampling {
                 next_sample.min(next_poll)
             } else {
                 next_poll
             };
+            if self.rtt.is_some() && self.device.is_some() {
+                deadline = deadline.min(self.rtt_next);
+            }
             let wait = if self.device.is_none() {
                 Duration::from_secs(60)
             } else {
@@ -118,12 +130,106 @@ impl Engine {
                             self.report(e);
                         }
                     }
+                    if self.rtt.is_some()
+                        && self.device.is_some()
+                        && Instant::now() >= self.rtt_next
+                    {
+                        self.rtt_next = Instant::now() + Duration::from_millis(RTT_POLL_MS);
+                        if let Err(e) = self.rtt_poll() {
+                            self.detach_rtt(Some(format!("{e:#}")));
+                        }
+                    }
                 }
             }
         }
     }
 
+    fn attach_rtt(&mut self, address: Option<u64>) -> Result<()> {
+        let dev = self.device.as_mut().context("未连接")?;
+        let mut core = dev.session.core(0)?;
+        let region = match address.or_else(|| self.image.as_ref().and_then(|img| img.rtt)) {
+            Some(addr) => ScanRegion::Exact(addr),
+            None => ScanRegion::Ram,
+        };
+        let rtt = Rtt::attach_region(&mut core, &region)
+            .map_err(|e| anyhow!("RTT 附加失败：{e}"))?;
+        let ptr = rtt.ptr();
+        let up = rtt
+            .up_channels
+            .iter()
+            .map(|c| RttChannelInfo {
+                number: c.number(),
+                name: c.name().map(str::to_owned),
+                size: c.buffer_size(),
+            })
+            .collect();
+        let down = rtt
+            .down_channels
+            .iter()
+            .map(|c| RttChannelInfo {
+                number: c.number(),
+                name: c.name().map(str::to_owned),
+                size: c.buffer_size(),
+            })
+            .collect();
+        drop(core);
+        self.rtt = Some(rtt);
+        self.rtt_next = Instant::now();
+        self.emit(Event::RttAttached { ptr, up, down });
+        self.emit(Event::Notice(format!("RTT 已附加 @ 0x{ptr:08X}")));
+        Ok(())
+    }
+
+    fn detach_rtt(&mut self, error: Option<String>) {
+        if self.rtt.take().is_some() {
+            self.emit(Event::RttDetached);
+        }
+        if let Some(msg) = error {
+            self.emit(Event::RttError(msg));
+        }
+    }
+
+    fn rtt_poll(&mut self) -> Result<()> {
+        let Some(rtt) = self.rtt.as_mut() else {
+            return Ok(());
+        };
+        let dev = self.device.as_mut().context("未连接")?;
+        let mut core = dev.session.core(0)?;
+        let mut chunks = Vec::new();
+        for ch in rtt.up_channels.iter_mut() {
+            let mut data = Vec::new();
+            let mut buf = [0u8; RTT_CHUNK];
+            while data.len() < RTT_MAX_PER_POLL {
+                match ch.read(&mut core, &mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        data.extend_from_slice(&buf[..n]);
+                        if n < buf.len() {
+                            break;
+                        }
+                    }
+                    Err(e) => bail!("RTT 读取失败：{e}"),
+                }
+            }
+            if !data.is_empty() {
+                chunks.push((ch.number(), data));
+            }
+        }
+        drop(core);
+        let mut sent = false;
+        for (channel, data) in chunks {
+            if self.tx.try_send(Event::RttData { channel, data }).is_ok() {
+                sent = true;
+            }
+        }
+        if sent {
+            self.ctx.request_repaint_after(Duration::from_millis(16));
+        }
+        Ok(())
+    }
+
     fn disconnect(&mut self) {
+        self.detach_rtt(None);
         if let Some(mut device) = self.device.take() {
             if let Err(e) = device.cleanup() {
                 self.report(e)
@@ -328,6 +434,7 @@ impl Engine {
     fn execute(&mut self, cmd: Command) -> Result<()> {
         match cmd {
             Command::Program(request) => {
+                self.detach_rtt(None);
                 let result = self.program(request);
                 if let Some(dev) = &self.device {
                     self.emit(Event::Breakpoints(dev.owned.clone()));
@@ -400,6 +507,40 @@ impl Engine {
                 self.emit(Event::Watch(self.watch.clone(), live, interval));
                 if self.state.halted() {
                     self.sample(false)?
+                }
+            }
+            Command::RttAttach(address) => {
+                if let Err(e) = self.attach_rtt(address) {
+                    self.detach_rtt(Some(format!("{e:#}")));
+                }
+            }
+            Command::RttDetach => self.detach_rtt(None),
+            Command::RttSend(channel, data) => {
+                if self.rtt.is_none() {
+                    self.emit(Event::RttError("RTT 尚未附加".into()));
+                    return Ok(());
+                }
+                let result = (|| -> Result<Option<String>> {
+                    let rtt = self.rtt.as_mut().expect("checked above");
+                    let dev = self.device.as_mut().context("未连接")?;
+                    let mut core = dev.session.core(0)?;
+                    let Some(ch) = rtt.down_channel(channel) else {
+                        return Ok(Some(format!("RTT 下行通道 #{channel} 不存在")));
+                    };
+                    let n = ch
+                        .write(&mut core, &data)
+                        .map_err(|e| anyhow!("RTT 发送失败：{e}"))?;
+                    Ok((n < data.len()).then(|| {
+                        format!(
+                            "RTT 下行缓冲区空间不足，仅发送 {n}/{} 字节",
+                            data.len()
+                        )
+                    }))
+                })();
+                match result {
+                    Ok(Some(msg)) => self.emit(Event::RttError(msg)),
+                    Ok(None) => {}
+                    Err(e) => self.emit(Event::RttError(format!("{e:#}"))),
                 }
             }
             Command::Stopped(token, op) => {

@@ -133,6 +133,7 @@ pub struct Image {
     pub functions: BTreeMap<String, u64>,
     pub path: PathBuf,
     pub has_debug: bool,
+    pub rtt: Option<u64>,
     data: Vec<u8>,
     markers: BTreeMap<u64, bool>,
     pub rows: Rows,
@@ -179,6 +180,17 @@ pub(crate) fn elf_functions(elf: &object::File<'_>) -> BTreeMap<String, u64> {
     functions
 }
 
+// SEGGER RTT keeps its control block in a global RAM object; locate it for fast attach.
+fn elf_rtt_symbol(elf: &object::File<'_>) -> Option<u64> {
+    elf.symbols()
+        .filter(|s| s.is_definition() && s.address() != 0)
+        .find_map(|s| {
+            let name = s.name().ok()?;
+            matches!(name, "_SEGGER_RTT" | "SEGGER_RTT" | "_SEGGER_RTT_CB")
+                .then(|| s.address())
+        })
+}
+
 impl Image {
     pub fn is_machine(&self) -> bool {
         self.data.is_empty()
@@ -201,6 +213,7 @@ impl Image {
     pub fn from_elf(path: PathBuf, data: Vec<u8>) -> Result<(Arc<Self>, crate::debug::Symbols)> {
         let elf = arm_elf(&data)?;
         let functions = elf_functions(&elf);
+        let rtt = elf_rtt_symbol(&elf);
         let rows = lines(&elf)?;
         let files: Vec<_> = rows.keys().cloned().collect();
         let mut ranges = Vec::new();
@@ -221,6 +234,7 @@ impl Image {
                 data,
                 markers,
                 functions,
+                rtt,
                 rows,
                 files,
                 globals,

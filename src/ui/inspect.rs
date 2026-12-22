@@ -75,15 +75,18 @@ impl Desk {
             return;
         }
         let mut select = None;
+        let mut open_fn = None;
         ScrollArea::both().show(ui, |ui| {
             for (i, row) in self.inspect.stack.iter().enumerate() {
                 let title = format!("#{i:<2}   {:08X}   {}", row.pc, row.name);
-                if ui
+                let resp = ui
                     .selectable_label(self.inspect.frame == i, title)
-                    .on_hover_text(&row.location)
-                    .clicked()
-                {
+                    .on_hover_text(format!("{}\n单击切换栈帧，双击跳转函数实现", row.location));
+                if resp.clicked() {
                     select = Some((i, row.pc))
+                }
+                if resp.double_clicked() {
+                    open_fn = Some(row.name.clone());
                 }
             }
         });
@@ -92,6 +95,9 @@ impl Desk {
                 self.follow(pc);
                 self.act(Action::Frame(i))
             }
+        }
+        if let Some(name) = open_fn {
+            self.jump_to_function(&name);
         }
     }
     pub(super) fn locals(&mut self, ui: &mut Ui) {
