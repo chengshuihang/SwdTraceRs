@@ -183,17 +183,17 @@ fn field_hover(f: &svd::Field) -> String {
 fn value_widget(ui: &mut Ui, entry: Option<&ReadEntry>, radix: Radix) {
     match entry {
         None => {
-            ui.monospace(RichText::new("—").color(MUTED));
+            ui.monospace(RichText::new("—").color(pal().muted));
         }
         Some(entry) => {
             if let Some(v) = entry.value {
                 let text = format_value(v, radix);
                 let color = if entry.stale {
-                    MUTED
+                    pal().muted
                 } else if entry.changed() {
-                    AMBER
+                    pal().amber
                 } else {
-                    GREEN
+                    pal().green
                 };
                 let resp = ui.monospace(RichText::new(text).color(color));
                 if entry.changed() {
@@ -207,13 +207,13 @@ fn value_widget(ui: &mut Ui, entry: Option<&ReadEntry>, radix: Radix) {
                 }
             } else {
                 ui.monospace(RichText::new("—").color(if entry.error.is_some() {
-                    RED
+                    pal().red
                 } else {
-                    MUTED
+                    pal().muted
                 }));
             }
             if let Some(err) = &entry.error {
-                ui.colored_label(RED, "读取失败").on_hover_text(err);
+                ui.colored_label(pal().red, "读取失败").on_hover_text(err);
             }
         }
     }
@@ -335,7 +335,7 @@ impl Desk {
             }
         }
         if !panel.error.is_empty() {
-            ui.colored_label(RED, &panel.error);
+            ui.colored_label(pal().red, &panel.error);
         }
         let (catalog, using_builtin) = match &panel.catalog {
             Some(c) => (CatalogRef::Owned(c.clone()), false),
@@ -353,7 +353,7 @@ impl Desk {
 
         if using_builtin {
             ui.colored_label(
-                BLUE,
+                pal().blue,
                 format!(
                     "{}  ·  {} 个寄存器  ·  内置只读 GPIO 视图",
                     catalog.device,
@@ -363,7 +363,7 @@ impl Desk {
             ui.weak("仅手动读取。GPIO 时钟关闭时跳过访问。");
         } else {
             ui.colored_label(
-                BLUE,
+                pal().blue,
                 format!(
                     "{}  ·  {} 个外设  ·  {} 个寄存器",
                     catalog.device,
@@ -372,7 +372,7 @@ impl Desk {
                 ),
             );
             if panel.bound_chip != chip {
-                ui.colored_label(AMBER, "请核对 SVD 与目标型号，确认前仅浏览。");
+                ui.colored_label(pal().amber, "请核对 SVD 与目标型号，确认前仅浏览。");
                 if ui.button(format!("确认用于 {chip}")).clicked() {
                     panel.bound_chip = chip.clone();
                 }
@@ -424,7 +424,7 @@ impl Desk {
                         action = read_action(vec![reg], using_builtin);
                     }
                     if let Some(reason) = reg.blocked {
-                        ui.colored_label(AMBER, "不可读").on_hover_text(reason);
+                        ui.colored_label(pal().amber, "不可读").on_hover_text(reason);
                     }
                 });
             }
@@ -536,7 +536,7 @@ impl Desk {
                             ui.weak(format!("+0x{:X}", r.offset));
                             value_widget(ui, panel.values.get(&r.name), panel.radix);
                             if let Some(reason) = r.blocked {
-                                ui.colored_label(AMBER, "不可读").on_hover_text(reason);
+                                ui.colored_label(pal().amber, "不可读").on_hover_text(reason);
                             }
                             let can_read = ready && r.blocked.is_none();
                             if ui
@@ -579,11 +579,11 @@ impl Desk {
                                                 let changed = prev
                                                     .is_some_and(|p| f.value(p) != fv);
                                                 let color = if stale {
-                                                    MUTED
+                                                    pal().muted
                                                 } else if changed {
-                                                    AMBER
+                                                    pal().amber
                                                 } else {
-                                                    GREEN
+                                                    pal().green
                                                 };
                                                 let resp = ui.monospace(
                                                     RichText::new(format_field(
@@ -610,14 +610,14 @@ impl Desk {
                                                 }
                                                 if let Some(meaning) = f.meaning(fv) {
                                                     ui.colored_label(
-                                                        if changed { AMBER } else { BLUE },
+                                                        if changed { pal().amber } else { pal().blue },
                                                         meaning,
                                                     );
                                                 }
                                             }
                                             None => {
                                                 ui.monospace(
-                                                    RichText::new("—").color(MUTED),
+                                                    RichText::new("—").color(pal().muted),
                                                 );
                                             }
                                         }

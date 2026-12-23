@@ -5,14 +5,6 @@ use std::{
     time::Instant,
 };
 
-const COLORS: [Color; 6] = [
-    BLUE,
-    GREEN,
-    AMBER,
-    Color::from_rgb(186, 138, 253),
-    RED,
-    Color::from_rgb(103, 232, 249),
-];
 const HISTORY: usize = 12_000;
 const FOLLOW: usize = 1200;
 
@@ -109,7 +101,7 @@ impl Traces {
     fn graph(&mut self, ui: &mut Ui) {
         let size = ui.available_size().max(vec2(140., 90.));
         let (resp, painter) = ui.allocate_painter(size, egui::Sense::click_and_drag());
-        painter.rect_filled(resp.rect, 3., CANVAS);
+        painter.rect_filled(resp.rect, 3., pal().canvas);
         let rect = egui::Rect::from_min_max(
             resp.rect.min + vec2(84., 11.),
             resp.rect.max - vec2(18., 26.),
@@ -122,7 +114,7 @@ impl Traces {
                 rect.center(),
                 Align2::CENTER_CENTER,
                 "选择全局变量并开始采样".into(),
-                MUTED,
+                pal().muted,
             );
             return;
         };
@@ -172,14 +164,14 @@ impl Traces {
                 rect.center(),
                 Align2::CENTER_CENTER,
                 "暂无有效样点".into(),
-                MUTED,
+                pal().muted,
             );
             return;
         }
         let pad = ((hi - lo) * 0.06).max(hi.abs() * 1e-6).max(1e-9);
         lo -= pad;
         hi += pad;
-        let grid = Stroke::new(1.0_f32, Color::from_rgb(35, 43, 53));
+        let grid = Stroke::new(1.0_f32, pal().plot_grid);
         let x = |t: f64| rect.left() + ((t - left) / span) as f32 * rect.width();
         let y = |v: f64| rect.bottom() - ((v - lo) / (hi - lo)) as f32 * rect.height();
         for n in 0..=4 {
@@ -195,7 +187,7 @@ impl Traces {
                 pos2(rect.left() - 7., y(v)),
                 Align2::RIGHT_CENTER,
                 label,
-                MUTED,
+                pal().muted,
             );
         }
         let ticks = (rect.width() / 95.).clamp(1., 10.) as usize;
@@ -211,11 +203,11 @@ impl Traces {
                 pos2(x(t), rect.bottom() + 5.),
                 align,
                 format!("{t:.3}s"),
-                MUTED,
+                pal().muted,
             );
         }
         let plot = painter.with_clip_rect(rect.intersect(painter.clip_rect()));
-        for (channel, &color) in COLORS.iter().enumerate().take(self.ids.len()) {
+        for (channel, &color) in pal().plot_colors.iter().enumerate().take(self.ids.len()) {
             let mut points = Vec::new();
             let stroke = Stroke::new(1.6_f32, color);
             for row in self.samples.range(begin..end) {
@@ -246,12 +238,12 @@ impl Traces {
             let px = x(row.t);
             plot.line_segment(
                 [pos2(px, rect.top()), pos2(px, rect.bottom())],
-                Stroke::new(1.0_f32, MUTED),
+                Stroke::new(1.0_f32, pal().muted),
             );
             resp.on_hover_ui(|ui| {
                 ui.monospace(format!("{:.6} s", row.t));
                 for (i, v) in row.values.iter().enumerate() {
-                    ui.colored_label(COLORS[i], format!("CH{}   {v}", i + 1));
+                    ui.colored_label(pal().plot_colors[i], format!("CH{}   {v}", i + 1));
                 }
             });
         }
@@ -340,7 +332,7 @@ impl Desk {
                             }
                             change = Some(Command::Watch(next, false, t.interval));
                         }
-                        ui.colored_label(index.map(|j| COLORS[j]).unwrap_or(MUTED), &g.name)
+                        ui.colored_label(index.map(|j| pal().plot_colors[j]).unwrap_or(pal().muted), &g.name)
                             .on_hover_text(format!(
                                 "{}   0x{:08X}   {} B",
                                 g.ty, g.address, g.width
@@ -348,7 +340,7 @@ impl Desk {
                         if let Some(v) = index.and_then(|j| t.values.get(j)) {
                             ui.monospace(g.display(v));
                             if t.stale {
-                                ui.colored_label(AMBER, "旧");
+                                ui.colored_label(pal().amber, "旧");
                             }
                         } else {
                             ui.weak(format!("0x{:08X}", g.address));
@@ -419,7 +411,7 @@ impl Desk {
                     .map(|b| g.display(b))
                     .unwrap_or_else(|| "—".into());
                 ui.colored_label(
-                    COLORS[i],
+                    pal().plot_colors[i],
                     format!(
                         "CH{}  {}  {}{}",
                         i + 1,
@@ -436,8 +428,8 @@ impl Desk {
         }
         if let Some(r) = result {
             match r {
-                Ok(()) => self.note(GREEN, "已保存 CSV"),
-                Err(e) => self.note(RED, e.to_string()),
+                Ok(()) => self.note(Tone::Ok, "已保存 CSV"),
+                Err(e) => self.note(Tone::Error, e.to_string()),
             }
         }
     }

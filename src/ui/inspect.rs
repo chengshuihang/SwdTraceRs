@@ -58,7 +58,7 @@ impl Desk {
                 .min_col_width(78.)
                 .show(ui, |ui| {
                     for (label, value) in &self.inspect.registers {
-                        ui.colored_label(BLUE, label);
+                        ui.colored_label(pal().blue, label);
                         ui.monospace(
                             value
                                 .map(|n| format!("0x{n:08X}"))
@@ -155,7 +155,7 @@ impl Desk {
         });
         if let Some((_, expr, old, input)) = &mut s.edit {
             ui.colored_label(
-                AMBER,
+                pal().amber,
                 format!(
                     "{expr}  {} @ 0x{:08X}  原值 {}",
                     old.ty, old.address, old.text
@@ -188,7 +188,7 @@ impl Desk {
             }
             if let Some((key, m)) = &s.members {
                 ui.separator();
-                ui.colored_label(BLUE, format!("{key}   {}", m.ty));
+                ui.colored_label(pal().blue, format!("{key}   {}", m.ty));
                 for row in &m.rows {
                     ui.horizontal(|ui| {
                         if ui.link(&row.path).clicked() {
@@ -287,7 +287,7 @@ impl Desk {
                 })
                 .clicked();
             if !valid {
-                ui.colored_label(AMBER, "请输入单个可读区域内的地址和长度");
+                ui.colored_label(pal().amber, "请输入单个可读区域内的地址和长度");
             }
         });
         if before.0 != s.address || before.1 != s.count {

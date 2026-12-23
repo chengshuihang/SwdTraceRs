@@ -17,7 +17,7 @@ impl Desk {
             .height(344.)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .truncate()
-            .selected_text(RichText::new(&self.chip).color(BLUE))
+            .selected_text(RichText::new(&self.chip).color(pal().blue))
             .show_ui(ui, |ui| {
                 let picker = &mut self.picker;
                 if opening {
@@ -140,8 +140,7 @@ impl Desk {
                     self.inspect = Default::default();
                     self.traces = Default::default();
                     self.peripherals.on_chip_changed();
-                    self.note(
-                        BLUE,
+                    self.note(Tone::Info,
                         format!(
                             "{name}  ·  {:?}  ·  {} 个可读内存区",
                             self.target.core_type,
@@ -149,7 +148,7 @@ impl Desk {
                         ),
                     );
                 }
-                Err(e) => self.note(RED, e.to_string()),
+                Err(e) => self.note(Tone::Error, e.to_string()),
             }
         }
     }

@@ -545,6 +545,30 @@ impl Engine {
             }
             Command::Stopped(token, op) => {
                 self.refresh(false);
+                if matches!(&op, Action::Reset(_)) {
+                    // Reset-and-halt works from a running target too: halt briefly, then reset.
+                    ensure!(self.epoch == token, "目标状态已变化，操作已取消");
+                    ensure!(!self.live, "请先停止采样");
+                    {
+                        let dev = self.device.as_mut().context("未连接")?;
+                        let mut core = dev.session.core(0)?;
+                        if control::state(&mut core)? != "halted" {
+                            core.halt(Duration::from_millis(600))?;
+                        }
+                        ensure!(control::state(&mut core)? == "halted", "目标暂停失败");
+                    }
+                    self.step_hit = None;
+                    let Action::Reset(entry) = op else {
+                        unreachable!()
+                    };
+                    let notice = self.reset_stop(&entry)?;
+                    self.emit(Event::Notice(notice));
+                    if let Some(dev) = &self.device {
+                        self.emit(Event::Breakpoints(dev.owned.clone()));
+                    }
+                    self.refresh(true);
+                    return Ok(());
+                }
                 ensure!(
                     self.state.halted() && self.epoch == token,
                     "停机现场已变化，操作已取消"

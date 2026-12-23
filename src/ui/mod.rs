@@ -4,6 +4,7 @@ mod inspect;
 mod peripherals;
 mod program;
 mod rtt;
+mod theme;
 mod toolbar;
 mod traces;
 
@@ -17,12 +18,7 @@ use std::{
     sync::Arc,
 };
 
-const BLUE: Color = Color::from_rgb(56, 189, 248);
-const GREEN: Color = Color::from_rgb(52, 211, 153);
-const RED: Color = Color::from_rgb(248, 113, 113);
-const AMBER: Color = Color::from_rgb(251, 191, 36);
-const MUTED: Color = Color::from_rgb(153, 163, 178);
-const CANVAS: Color = Color::from_rgb(10, 14, 18);
+use theme::pal;
 
 // While an IME is composing, Enter confirms the composition instead of the field.
 pub(super) fn ime_committing(ui: &Ui) -> bool {
@@ -64,19 +60,7 @@ fn theme(ctx: &egui::Context) {
         }
     }
     ctx.set_fonts(fonts);
-    let mut v = egui::Visuals::dark();
-    v.panel_fill = Color::from_rgb(18, 22, 27);
-    v.window_fill = v.panel_fill;
-    v.extreme_bg_color = CANVAS;
-    v.selection.bg_fill = Color::from_rgb(20, 75, 107);
-    v.hyperlink_color = BLUE;
-    ctx.set_visuals(v);
-    ctx.style_mut(|s| {
-        s.spacing.item_spacing = egui::vec2(7., 4.);
-        s.spacing.button_padding = egui::vec2(9., 5.);
-        s.text_styles
-            .insert(egui::TextStyle::Monospace, egui::FontId::monospace(13.));
-    });
+    theme::setup_visuals(ctx);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -122,9 +106,31 @@ enum RttPending {
     Connect(Option<u64>),
 }
 
+// Log messages store a semantic tone so theme switches recolor existing entries.
+#[derive(Clone, Copy)]
+enum Tone {
+    Error,
+    Ok,
+    Info,
+    Dim,
+}
+
+impl Tone {
+    fn color(self) -> Color {
+        let p = pal();
+        match self {
+            Self::Error => p.red,
+            Self::Ok => p.green,
+            Self::Info => p.blue,
+            Self::Dim => p.muted,
+        }
+    }
+}
+
 struct Desk {
     worker: Worker,
     toolbar: toolbar::Toolbar,
+    appearance: theme::Appearance,
     program: Option<program::Dialog>,
     entry: String,
     peripherals: peripherals::Panel,
@@ -146,7 +152,7 @@ struct Desk {
     editor: editor::Editor,
     inspect: inspect::Inspector,
     traces: traces::Traces,
-    log: VecDeque<(Color, String)>,
+    log: VecDeque<(Tone, String)>,
     confirmation: Option<Confirm>,
 }
 
@@ -154,6 +160,9 @@ impl App {
     pub fn new(ctx: &egui::Context) -> Self {
         theme(ctx);
         let mut desk = Desk::new(ctx);
+        let mode = theme::load();
+        desk.appearance = mode;
+        theme::apply_appearance(ctx, mode);
         desk.submit(Command::Scan);
         Self {
             dock: layout(),
@@ -171,6 +180,7 @@ impl Desk {
         Self {
             worker: Worker::start(ctx.clone()),
             toolbar: Default::default(),
+            appearance: theme::Appearance::Dark,
             program: None,
             entry: "main".into(),
             peripherals: Default::default(),
@@ -200,6 +210,7 @@ impl Desk {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        theme::sync_palette(ctx);
         let desk = &mut self.desk;
         desk.receive();
         egui::TopBottomPanel::top("controls").show(ctx, |ui| {
@@ -214,16 +225,16 @@ impl eframe::App for App {
                 }
                 match &desk.state {
                     State::Detached => {
-                        ui.colored_label(MUTED, "未连接");
+                        ui.colored_label(pal().muted, "未连接");
                     }
                     State::Running => {
-                        ui.colored_label(GREEN, "运行中");
+                        ui.colored_label(pal().green, "运行中");
                     }
                     State::Unknown => {
-                        ui.colored_label(RED, "状态未知");
+                        ui.colored_label(pal().red, "状态未知");
                     }
                     State::Halted { pc, sp, reason } => {
-                        ui.colored_label(AMBER, reason);
+                        ui.colored_label(pal().amber, reason);
                         ui.monospace(format!("PC {pc:08X}   SP {sp:08X}"));
                     }
                 }
@@ -231,9 +242,11 @@ impl eframe::App for App {
                     ui.label(format!("SWD  {} kHz", desk.actual));
                 }
                 ui.separator();
-                if let Some((color, msg)) = desk.log.back() {
-                    ui.add(egui::Label::new(RichText::new(msg).color(*color)).truncate())
-                        .on_hover_text(msg);
+                if let Some((tone, msg)) = desk.log.back() {
+                    ui.add(
+                        egui::Label::new(RichText::new(msg).color(tone.color())).truncate(),
+                    )
+                    .on_hover_text(msg);
                 }
             });
         });
@@ -256,11 +269,11 @@ impl Desk {
     fn stopped(&self) -> bool {
         self.state.halted() && !self.busy
     }
-    fn note(&mut self, color: Color, text: impl Into<String>) {
+    fn note(&mut self, tone: Tone, text: impl Into<String>) {
         if self.log.len() >= 300 {
             self.log.pop_front();
         }
-        self.log.push_back((color, text.into()));
+        self.log.push_back((tone, text.into()));
     }
     fn submit(&mut self, cmd: Command) {
         if self.busy || self.confirmation.is_some() {
@@ -269,7 +282,7 @@ impl Desk {
         if self.worker.send(cmd) {
             self.busy = true
         } else {
-            self.note(RED, "调试线程不可用")
+            self.note(Tone::Error, "调试线程不可用")
         }
     }
     fn act(&mut self, action: Action) {
@@ -280,10 +293,10 @@ impl Desk {
         match self.rtt_pending.take() {
             Some(RttPending::Scan(addr)) => {
                 if self.probes.is_empty() {
-                    self.note(RED, "未发现可用探针，无法启动 RTT");
+                    self.note(Tone::Error, "未发现可用探针，无法启动 RTT");
                     false
                 } else if self.chip.trim().is_empty() {
-                    self.note(RED, "请先选择目标芯片，无法启动 RTT");
+                    self.note(Tone::Error, "请先选择目标芯片，无法启动 RTT");
                     false
                 } else {
                     self.rtt_pending = Some(RttPending::Connect(addr));
@@ -300,7 +313,7 @@ impl Desk {
                     self.submit(Command::RttAttach(addr));
                     true
                 } else {
-                    self.note(RED, "连接目标失败，无法启动 RTT");
+                    self.note(Tone::Error, "连接目标失败，无法启动 RTT");
                     false
                 }
             }
@@ -325,7 +338,7 @@ impl Desk {
             .anchor(egui::Align2::CENTER_CENTER, [0., 0.])
             .show(ctx, |ui| {
                 ui.set_max_width(510.);
-                ui.colored_label(AMBER, &c.text);
+                ui.colored_label(pal().amber, &c.text);
                 ui.horizontal(|ui| {
                     if ui.button("取消").clicked() {
                         answer = Some(false)
@@ -355,7 +368,7 @@ impl Desk {
                         self.state = State::Detached;
 
                         self.confirmation = None;
-                        self.note(RED, "调试线程已终止，请重新启动程序");
+                        self.note(Tone::Error, "调试线程已终止，请重新启动程序");
                     }
                     break;
                 }
@@ -372,12 +385,12 @@ impl Desk {
                         }
                     }
                 }
-                Event::Error(msg) => self.note(RED, msg),
-                Event::Notice(msg) => self.note(BLUE, msg),
+                Event::Error(msg) => self.note(Tone::Error, msg),
+                Event::Notice(msg) => self.note(Tone::Info, msg),
                 Event::Probes(probes) => {
                     self.probes = probes;
                     self.selected = 0;
-                    self.note(MUTED, format!("发现 {} 个探针", self.probes.len()));
+                    self.note(Tone::Dim, format!("发现 {} 个探针", self.probes.len()));
                 }
                 Event::InvalidateImage => {
                     self.image = None;
@@ -392,8 +405,7 @@ impl Desk {
                     self.editor.live_assembly(at, bytes);
                 }
                 Event::Loaded(image) => {
-                    self.note(
-                        GREEN,
+                    self.note(Tone::Ok,
                         format!(
                             "已索引 {} 个文件，{} 个全局标量",
                             image.files.len(),
@@ -413,8 +425,7 @@ impl Desk {
                     self.inspect.invalidate();
                     self.peripherals.reset_session();
                     self.rtt.reset_session();
-                    self.note(
-                        GREEN,
+                    self.note(Tone::Ok,
                         format!(
                             "{}  已连接 · {:?} · {} 个可读内存区",
                             self.chip,
@@ -468,7 +479,7 @@ impl Desk {
                 Event::RttDetached => self.rtt.on_detached(),
                 Event::RttData { channel, data } => self.rtt.push(channel, &data),
                 Event::RttError(msg) => {
-                    self.note(RED, msg.clone());
+                    self.note(Tone::Error, msg.clone());
                     self.rtt.set_error(msg);
                 }
             }
@@ -517,8 +528,8 @@ impl TabViewer for Desk {
             Peripheral => self.peripheral(ui),
             Log => {
                 ScrollArea::vertical().stick_to_bottom(true).show(ui, |ui| {
-                    for (i, (c, s)) in self.log.iter().enumerate() {
-                        ui.colored_label(*c, format!("{:03}   {s}", i + 1));
+                    for (i, (tone, s)) in self.log.iter().enumerate() {
+                        ui.colored_label(tone.color(), format!("{:03}   {s}", i + 1));
                     }
                 });
             }

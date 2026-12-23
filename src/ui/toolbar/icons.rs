@@ -1,12 +1,37 @@
 use super::*;
 use egui::{text::LayoutJob, FontId, Pos2, Shape, TextFormat};
 
+fn is_light() -> bool {
+    pal().canvas.r() > 128
+}
+
 fn colors(tool: Tool, enabled: bool) -> (Color, Color, Color) {
+    let rgb = |v: u32| Color::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8);
+    if is_light() {
+        if !enabled {
+            return (
+                Color::from_gray(126),
+                Color::from_gray(236),
+                Color::from_gray(206),
+            );
+        }
+        // Light fills with dark, high-contrast accent text and readable borders.
+        let (fill, border) = match tool {
+            Attach | Continue => (0xe3f4ea, 0x8ccaa6),
+            Pause | Flash => (0xfdf1d6, 0xdcb870),
+            Reset | Detach => (0xfbe5e6, 0xe0a0a4),
+            Verify => (0xf0e8fc, 0xbfa5e6),
+            Open | Scan => (0xe0effc, 0x94c4ec),
+            Into | Over | Out => (0xe2f2fa, 0x96c8e2),
+            _ => (0xf3f5f8, 0xc4ccd6),
+        };
+        return (tool.accent(), rgb(fill), rgb(border));
+    }
     if !enabled {
         return (
-            Color::from_gray(160),
+            Color::from_gray(150),
             Color::from_gray(32),
-            Color::from_gray(72),
+            Color::from_gray(64),
         );
     }
     // Dark fills and bright foregrounds follow SwdTraceTheme's toolbar palette.
@@ -19,7 +44,6 @@ fn colors(tool: Tool, enabled: bool) -> (Color, Color, Color) {
         Into | Over | Out => (0x112635, 0x24516c),
         _ => (0x1c232c, 0x394553),
     };
-    let rgb = |v: u32| Color::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8);
     (tool.accent(), rgb(fill), rgb(border))
 }
 
@@ -59,14 +83,15 @@ pub(super) fn button(ui: &mut Ui, tool: Tool, desk: &Desk, instruction: bool) ->
         ui.painter(),
         origin,
         tool,
-        if enabled { fg } else { Color::from_gray(105) },
+        fg,
     );
     let hint = format!("{}   ·   {}", tool.hint(instruction), shortcut);
-    let disabled = if matches!(tool, Verify) {
-        desk.verify_blocker()
-            .map(|reason| format!("{hint}\n{reason}"))
-    } else {
-        None
+    let disabled = match tool {
+        Verify => desk
+            .verify_blocker()
+            .map(|reason| format!("{hint}\n{reason}")),
+        Reset if desk.traces.live => Some(format!("{hint}\n请先停止实时采样")),
+        _ => None,
     };
     r.on_hover_text(&hint)
         .on_disabled_hover_text(disabled.unwrap_or(hint))
@@ -190,9 +215,28 @@ fn paint(p: &egui::Painter, origin: Pos2, tool: Tool, color: Color) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn contrast(a: Color, b: Color) -> f32 {
+        let lum = |c: Color| {
+            let ch = |v: u8| {
+                let s = v as f32 / 255.;
+                if s <= 0.04045 {
+                    s / 12.92
+                } else {
+                    ((s + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * ch(c.r()) + 0.7152 * ch(c.g()) + 0.0722 * ch(c.b())
+        };
+        let (x, y) = (lum(a), lum(b));
+        (x.max(y) + 0.05) / (x.min(y) + 0.05)
+    }
+
     #[test]
     fn disabled_controls_have_no_accent() {
-        assert_eq!(colors(Continue, true).0, GREEN);
+        let _guard = theme::test_lock();
+        theme::apply_appearance(&egui::Context::default(), theme::Appearance::Dark);
+        assert_eq!(colors(Continue, true).0, pal().green);
         for &tool in TOOLS {
             let (text, fill, outline) = colors(tool, false);
             for c in [text, fill, outline] {
@@ -200,5 +244,24 @@ mod tests {
                 assert_eq!(c.g(), c.b())
             }
         }
+    }
+
+    #[test]
+    fn toolbar_buttons_are_legible_in_both_themes() {
+        let _guard = theme::test_lock();
+        let ctx = egui::Context::default();
+        for mode in [theme::Appearance::Light, theme::Appearance::Dark] {
+            theme::apply_appearance(&ctx, mode);
+            for &tool in TOOLS {
+                let (fg, bg, _border) = colors(tool, true);
+                assert!(
+                    contrast(fg, bg) >= 4.0,
+                    "{mode:?} tool {tool:?} fg={fg:?} bg={bg:?} contrast too low"
+                );
+                let (dfg, dbg, _dborder) = colors(tool, false);
+                assert!(contrast(dfg, dbg) >= 3.0, "{mode:?} disabled {tool:?} too faint");
+            }
+        }
+        theme::apply_appearance(&ctx, theme::Appearance::Dark);
     }
 }

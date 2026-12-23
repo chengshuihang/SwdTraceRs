@@ -11,6 +11,9 @@ struct Row {
     asm: bool,
     text: String,
     spans: Vec<Span>,
+    // Skeleton line (brace / `else` / signature) inside a block that has machine code;
+    // keeps highlighting even when it has no own instruction address.
+    structural: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,14 +35,6 @@ struct Span {
     kind: TokenKind,
 }
 
-const SYN_DEFAULT: Color = Color::from_gray(210);
-const SYN_KEYWORD: Color = Color::from_rgb(198, 120, 221);
-const SYN_TYPE: Color = Color::from_rgb(86, 182, 194);
-const SYN_STRING: Color = Color::from_rgb(152, 195, 121);
-const SYN_NUMBER: Color = Color::from_rgb(209, 154, 102);
-const SYN_CALL: Color = Color::from_rgb(97, 175, 239);
-const SYN_COMMENT: Color = MUTED;
-const SYN_PREPROC: Color = AMBER;
 
 const KEYWORDS: &[&str] = &[
     "auto", "break", "case", "const", "continue", "default", "do", "else", "enum", "extern",
@@ -69,8 +64,8 @@ fn push_span(spans: &mut Vec<Span>, start: usize, end: usize, kind: TokenKind) {
     spans.push(Span { start, end, kind });
 }
 
-// Lightweight C/C++ tokenizer. The caller only paints these colors on lines that
-// map to an instruction address; unmapped lines stay muted.
+// Lightweight C/C++ tokenizer. Painted on lines with an instruction address or
+// structural skeleton lines; other unmapped lines stay muted.
 fn highlight_line(text: &str, in_block: &mut bool) -> Vec<Span> {
     let mut spans = Vec::new();
     let bytes = text.as_bytes();
@@ -287,7 +282,134 @@ fn asm_row(i: Instruction) -> Row {
         asm: true,
         text: format!("{:<14} {}", i.bytes, i.text),
         spans: Vec::new(),
+        structural: false,
     }
+}
+
+// Syntactically a skeleton line (brace, bare `else`, or function signature), not a statement.
+fn skeleton_shape(text: &str, next_nonempty: Option<&str>) -> bool {
+    let s = text.trim();
+    if s.is_empty()
+        || s.starts_with('#')
+        || s.starts_with("//")
+        || s.starts_with("/*")
+        || s.starts_with('*')
+    {
+        return false;
+    }
+    // Pure brace lines: "{", "}", "} }", plus struct/initializer closing "};".
+    if s == "};" || s.chars().all(|c| c == '{' || c == '}' || c.is_whitespace()) {
+        return true;
+    }
+    // Bare `else` (optionally with braces), not `else if (...)` or an inline statement.
+    let no_braces = s
+        .trim_matches(|c: char| c.is_whitespace() || c == '{' || c == '}')
+        .trim();
+    if no_braces == "else" {
+        return true;
+    }
+    // Function signature followed by `{` on the next line; GCC maps function entry
+    // instructions to the `{` line, leaving the signature line without an address.
+    if let Some(next) = next_nonempty {
+        if next.trim() == "{" && s.contains('(') && s.ends_with(')') {
+            let first_word: String = s
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if !matches!(
+                first_word.as_str(),
+                "if" | "else" | "while" | "for" | "switch" | "catch" | "do" | "return"
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn brace_events(spans: &[Span], text: &str) -> Vec<char> {
+    let mut out = Vec::new();
+    for span in spans {
+        if matches!(
+            span.kind,
+            TokenKind::String | TokenKind::Comment | TokenKind::Preproc
+        ) {
+            continue;
+        }
+        if let Some(part) = text.get(span.start..span.end) {
+            for ch in part.chars() {
+                if ch == '{' || ch == '}' {
+                    out.push(ch);
+                }
+            }
+        }
+    }
+    out
+}
+
+// Decide which skeleton lines keep highlighting: only those belonging to a `{...}`
+// block that actually contains machine instructions in the loaded image. A function
+// that was garbage-collected from the ELF has no addresses in its block, so all of
+// its signature/braces/else lines stay muted together.
+fn skeleton_flags(source: &[String], spans: &[Vec<Span>], has_addr: &[bool]) -> Vec<bool> {
+    let n = source.len();
+    let mut next_nonempty = vec![None; n];
+    let mut next = None;
+    for i in (0..n).rev() {
+        next_nonempty[i] = next;
+        if !source[i].trim().is_empty() {
+            next = Some(i);
+        }
+    }
+
+    let mut blocks: Vec<(usize, usize)> = Vec::new();
+    let mut stack: Vec<usize> = Vec::new();
+    let mut opened = vec![None; n];
+    let mut closed = vec![None; n];
+    for i in 0..n {
+        for ch in brace_events(&spans[i], &source[i]) {
+            if ch == '{' {
+                let id = blocks.len();
+                // Unclosed blocks extend to EOF rather than collapsing to one line.
+                blocks.push((i, n.saturating_sub(1)));
+                stack.push(id);
+                if opened[i].is_none() {
+                    opened[i] = Some(id);
+                }
+            } else if let Some(id) = stack.pop() {
+                blocks[id].1 = i;
+                closed[i] = Some(id);
+            }
+        }
+    }
+
+    let block_has_addr: Vec<bool> = blocks
+        .iter()
+        .map(|&(s, e)| (s..=e.max(s)).any(|i| has_addr[i]))
+        .collect();
+
+    let mut flags = vec![false; n];
+    for i in 0..n {
+        let shape = skeleton_shape(
+            &source[i],
+            next_nonempty[i].map(|j| source[j].as_str()),
+        );
+        if !shape {
+            continue;
+        }
+        let trimmed = source[i].trim();
+        let ref_block = if let Some(id) = opened[i] {
+            Some(id)
+        } else if !trimmed.starts_with('}') {
+            // Bare `else` or signature line: belongs to the block that follows it.
+            next_nonempty[i].and_then(|j| opened[j])
+        } else {
+            // Closing brace line: belongs to the block it closes.
+            closed[i]
+        };
+        flags[i] = ref_block.is_some_and(|id| block_has_addr[id]);
+    }
+    flags
 }
 
 fn identifier_at(text: &str, x: f32, left: f32, char_width: f32) -> Option<String> {
@@ -368,17 +490,35 @@ fn build(
             }
         }
     }
-    let mut rows = Vec::with_capacity(source.len());
     let mut in_block = false;
-    for (i, text) in source.into_iter().enumerate() {
+    let spans_per_line: Vec<Vec<Span>> = source
+        .iter()
+        .map(|text| highlight_line(text, &mut in_block))
+        .collect();
+    let has_addr: Vec<bool> = (0..source.len())
+        .map(|i| first.contains_key(&((i + 1) as u64)))
+        .collect();
+    let structural = skeleton_flags(&source, &spans_per_line, &has_addr);
+    let mut rows = Vec::with_capacity(source.len());
+    for (i, (((text, spans), structural), has)) in source
+        .into_iter()
+        .zip(spans_per_line)
+        .zip(structural)
+        .zip(has_addr)
+        .enumerate()
+    {
         let line = i as u64 + 1;
-        let spans = highlight_line(&text, &mut in_block);
         rows.push(Row {
             line,
-            address: first.get(&line).copied(),
+            address: if has {
+                first.get(&line).copied()
+            } else {
+                None
+            },
             asm: false,
             text,
             spans,
+            structural,
         });
         if let Some(mut asm) = assembly.remove(&line) {
             rows.append(&mut asm)
@@ -593,8 +733,7 @@ impl Desk {
             }
         } else {
             self.open(None, Some(addr));
-            self.note(
-                BLUE,
+            self.note(Tone::Info,
                 format!("函数 {name} @ 0x{addr:08X} 没有源码行信息，显示反汇编"),
             );
         }
@@ -629,7 +768,7 @@ impl Desk {
                 let text = if is_active {
                     RichText::new(name)
                 } else if open.contains(&i) {
-                    RichText::new(name).color(BLUE)
+                    RichText::new(name).color(pal().blue)
                 } else {
                     RichText::new(name)
                 };
@@ -764,12 +903,12 @@ impl Desk {
                     .cloned()
                     .unwrap_or_else(|| PathBuf::from(&image.files[i]));
                 let label = path.display().to_string();
-                ui.add(egui::Label::new(RichText::new(&label).color(BLUE)).truncate())
+                ui.add(egui::Label::new(RichText::new(&label).color(pal().blue)).truncate())
                     .on_hover_text(label);
                 if !self.editor.docs[active].rows.is_empty()
                     && self.editor.docs[active].rows[0].asm
                 {
-                    ui.colored_label(AMBER, "源码未找到，显示汇编");
+                    ui.colored_label(pal().amber, "源码未找到，显示汇编");
                 }
                 if ui
                     .checkbox(&mut self.editor.docs[active].mixed, "内联汇编")
@@ -810,7 +949,7 @@ impl Desk {
                 }
             }
             if file.is_none() {
-                ui.colored_label(BLUE, "Thumb 反汇编");
+                ui.colored_label(pal().blue, "Thumb 反汇编");
             }
             if pc.is_some() {
                 if ui.button("跟随 PC").clicked() {
@@ -926,7 +1065,7 @@ impl Desk {
                     }
                 }
                 if doc.selected == Some(n) {
-                    painter.rect_filled(rect, 0., Color::from_rgb(20, 48, 71));
+                    painter.rect_filled(rect, 0., pal().line_select_bg);
                 }
                 let active_row = if row.asm {
                     pc.is_some() && pc == row.address
@@ -935,13 +1074,13 @@ impl Desk {
                 };
                 let at = |x| egui::pos2(rect.left() + x, rect.center().y);
                 if active_row {
-                    painter.rect_filled(rect, 0., Color::from_rgb(65, 57, 29));
+                    painter.rect_filled(rect, 0., pal().pc_line_bg);
                 }
                 if doc.selected == Some(n) {
                     painter.rect_filled(
                         egui::Rect::from_min_size(rect.min, egui::vec2(2., rect.height())),
                         0.,
-                        BLUE,
+                        pal().blue,
                     );
                 }
                 let draw = |x, s: &str, color| {
@@ -954,16 +1093,16 @@ impl Desk {
                     );
                 };
                 if active_row {
-                    draw(18., ">", AMBER)
+                    draw(18., ">", pal().amber)
                 }
                 if !row.asm {
-                    draw(30., &format!("{:5}", row.line), MUTED)
+                    draw(30., &format!("{:5}", row.line), pal().muted)
                 }
                 if let Some(addr) = row.address {
                     draw(
                         79.,
                         &format!("{addr:08X}"),
-                        if active_row { AMBER } else { BLUE },
+                        if active_row { pal().amber } else { pal().blue },
                     );
                     if row.breakpoint().is_some() {
                         let set = self.breakpoints.contains(&addr);
@@ -976,9 +1115,9 @@ impl Desk {
                             at(9.),
                             if set { 5. } else { 3. },
                             if set || hit.hovered() {
-                                RED
+                                pal().red
                             } else {
-                                Color::from_gray(71)
+                                pal().bp_idle
                             },
                         );
                         let hit = hit.on_hover_text("切换断点   Ctrl+Shift+B / F9");
@@ -991,12 +1130,13 @@ impl Desk {
                     }
                 }
                 if row.asm {
-                    draw(173., &row.text, GREEN);
-                } else if row.address.is_none() {
-                    // Lines without an address are not compiled into this image.
-                    draw(158., &row.text, MUTED);
+                    draw(173., &row.text, pal().green);
+                } else if row.address.is_none() && !row.structural {
+                    // Statements with no emitted instructions stay muted; skeleton
+                    // lines highlight only inside blocks that exist in the image.
+                    draw(158., &row.text, pal().code_muted);
                 } else if row.spans.is_empty() {
-                    draw(158., &row.text, SYN_DEFAULT);
+                    draw(158., &row.text, pal().syn_default);
                 } else {
                     let mut x = 158.;
                     for span in &row.spans {
@@ -1007,14 +1147,14 @@ impl Desk {
                             continue;
                         }
                         let color = match span.kind {
-                            TokenKind::Keyword => SYN_KEYWORD,
-                            TokenKind::Type => SYN_TYPE,
-                            TokenKind::String => SYN_STRING,
-                            TokenKind::Number => SYN_NUMBER,
-                            TokenKind::Comment => SYN_COMMENT,
-                            TokenKind::Preproc => SYN_PREPROC,
-                            TokenKind::Call => SYN_CALL,
-                            TokenKind::Plain => SYN_DEFAULT,
+                            TokenKind::Keyword => pal().syn_keyword,
+                            TokenKind::Type => pal().syn_type,
+                            TokenKind::String => pal().syn_string,
+                            TokenKind::Number => pal().syn_number,
+                            TokenKind::Comment => pal().syn_comment,
+                            TokenKind::Preproc => pal().syn_preproc,
+                            TokenKind::Call => pal().syn_call,
+                            TokenKind::Plain => pal().syn_default,
                         };
                         let drawn = painter.text(
                             at(x),
@@ -1094,6 +1234,117 @@ mod tests {
             .any(|s| s.kind == TokenKind::Keyword && &line[s.start..s.end] == "return"));
         assert!(spans.iter().any(|s| s.kind == TokenKind::Number
             && &line[s.start..s.end] == "1"));
+    }
+
+    fn flags_for(code: &str, with_addr: &[usize]) -> Vec<bool> {
+        let lines: Vec<String> = code.lines().map(str::to_owned).collect();
+        let mut in_block = false;
+        let spans: Vec<Vec<Span>> = lines
+            .iter()
+            .map(|l| highlight_line(l, &mut in_block))
+            .collect();
+        let has_addr: Vec<bool> = (0..lines.len())
+            .map(|i| with_addr.contains(&(i + 1)))
+            .collect();
+        skeleton_flags(&lines, &spans, &has_addr)
+    }
+
+    #[test]
+    fn skeleton_shape_only_matches_blocks_else_and_signatures() {
+        assert!(skeleton_shape(
+            "void HAL_GPIO_WritePin(GPIO_TypeDef *GPIOx, uint16_t GPIO_Pin)",
+            Some("{")
+        ));
+        assert!(skeleton_shape("static int add(int a, int b)", Some("  {")));
+        assert!(skeleton_shape("{", None));
+        assert!(skeleton_shape("}", None));
+        assert!(skeleton_shape("} else {", None));
+        assert!(skeleton_shape("else", None));
+        assert!(skeleton_shape("};", None));
+
+        assert!(!skeleton_shape("GPIOx->BSRR = GPIO_Pin;", Some("{")));
+        assert!(!skeleton_shape("assert_param(IS_GPIO_PIN(GPIO_Pin));", Some("}")));
+        assert!(!skeleton_shape("else if (PinState > 0)", Some("{")));
+        assert!(!skeleton_shape("if (PinState != GPIO_PIN_RESET)", Some("{")));
+        assert!(!skeleton_shape("while (running)", Some("{")));
+        assert!(!skeleton_shape("return HAL_OK;", None));
+        assert!(!skeleton_shape("/* Check the parameters */", Some("{")));
+        assert!(!skeleton_shape("#include \"gpio.h\"", None));
+    }
+
+    #[test]
+    fn live_function_skeleton_lights_but_unused_function_stays_muted() {
+        // Mirrors HAL_GPIO_WritePin: addresses only on `{`, `if`, statements, last `}`.
+        let live = "\
+void HAL_GPIO_WritePin(GPIO_TypeDef *GPIOx, uint16_t GPIO_Pin)
+{
+  assert_param(IS_GPIO_PIN(GPIO_Pin));
+  if (PinState != GPIO_PIN_RESET)
+  {
+    GPIOx->BSRR = GPIO_Pin;
+  }
+  else
+  {
+    GPIOx->BSRR = (uint32_t)GPIO_Pin << 16U;
+  }
+}";
+        // 1-based line numbers with instruction address: `{`(2), `if`(4), bsrr(6), else-bsrr(10), last `}`(12).
+        let f = flags_for(live, &[2, 4, 6, 10, 12]);
+        assert_eq!(
+            f,
+            vec![
+                true, // 0: signature (uses following function body block)
+                true, // 1: function `{` (function body has instructions)
+                false, // 2: assert_param (statement, not skeleton)
+                false, // 3: if (statement, not skeleton)
+                true, // 4: if `{` (if block contains line 6)
+                false, // 5: bsrr (statement)
+                true, // 6: if `}` (closes if block containing line 6)
+                true, // 7: `else` (uses following else block containing line 10)
+                true, // 8: else `{`
+                false, // 9: bsrr (statement)
+                true, // 10: else `}` (closes else block containing line 10)
+                true, // 11: final `}`
+            ]
+        );
+
+        // Whole function absent from the ELF (no address on any line, like ReadPin).
+        let dead = "\
+GPIO_PinState HAL_GPIO_ReadPin(GPIO_TypeDef *GPIOx, uint16_t GPIO_Pin)
+{
+  GPIO_PinState bitstatus;
+  if ((GPIOx->IDR & GPIO_Pin) != 0x00U)
+  {
+    bitstatus = GPIO_PIN_SET;
+  }
+  else
+  {
+    bitstatus = GPIO_PIN_RESET;
+  }
+  return bitstatus;
+}";
+        let fd = flags_for(dead, &[]);
+        assert!(fd.iter().all(|&v| !v), "unused function must have zero highlighted skeleton lines");
+
+        // Live outer function containing a dead inner block: inner braces stay muted.
+        let mixed = "\
+int f(int x)
+{
+  if (x)
+  {
+    return 1;
+  }
+  if (0)
+  {
+    return 2;
+  }
+  return 0;
+}";
+        // Addresses on lines 1 (signature), 3 (if x), 5 (return 1), 11 (return 0).
+        let fm = flags_for(mixed, &[1, 3, 5, 11]);
+        assert!(fm[0], "outer signature lights");
+        assert!(fm[1] && fm[3] && fm[5], "live outer and if(x) braces light");
+        assert!(!fm[8] && !fm[10], "dead if(0) block braces must stay muted");
     }
 
     #[test]

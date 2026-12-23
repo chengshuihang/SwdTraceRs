@@ -81,7 +81,7 @@ impl Desk {
         let format = match FlashFormat::detect(&path) {
             Ok(v) => v,
             Err(e) => {
-                self.note(RED, e.to_string());
+                self.note(Tone::Error, e.to_string());
                 return;
             }
         };
@@ -175,14 +175,14 @@ impl Desk {
         ui.set_width(480.);
         ui.heading("烧写并校验");
         ui.add_space(6.);
-        ui.colored_label(BLUE, dlg.path.display().to_string());
+        ui.colored_label(pal().blue, dlg.path.display().to_string());
         let functions = match &dlg.data {
             Some(Ok((bytes, functions))) => {
                 ui.weak(format!("已导入 {} 字节", bytes.len()));
                 Some(functions)
             }
             Some(Err(e)) => {
-                ui.colored_label(RED, format!("导入失败  {e:#}"));
+                ui.colored_label(pal().red, format!("导入失败  {e:#}"));
                 None
             }
             None => {
@@ -228,7 +228,7 @@ impl Desk {
             });
             ready &= self.probes.get(self.selected).is_some() && !self.chip.trim().is_empty();
             if self.probes.is_empty() && !self.busy {
-                ui.colored_label(AMBER, "请连接 SWD 探针后点击扫描");
+                ui.colored_label(pal().amber, "请连接 SWD 探针后点击扫描");
             }
         }
         if matches!(dlg.format, FlashFormat::Bin(_)) {
@@ -255,7 +255,7 @@ impl Desk {
                 dlg.format = FlashFormat::Bin(a)
             } else {
                 ready = false;
-                ui.colored_label(AMBER, "请核对芯片型号并输入十六进制起始地址");
+                ui.colored_label(pal().amber, "请核对芯片型号并输入十六进制起始地址");
             }
         }
         ui.horizontal(|ui| {
@@ -267,7 +267,7 @@ impl Desk {
             ui.weak("停在复位入口并显示汇编，不运行启动代码。");
         } else if entry.starts_with("0x") || entry.starts_with("0X") {
             if parse_base(entry).is_none() {
-                ui.colored_label(RED, "停点地址无效");
+                ui.colored_label(pal().red, "停点地址无效");
                 ready = false;
             } else {
                 ui.weak("复位后运行到指定的硬件断点。");
@@ -281,18 +281,18 @@ impl Desk {
         }
         ui.separator();
         ui.colored_label(
-            AMBER,
+            pal().amber,
             "将暂停目标、停止采样并清除本会话断点。\n擦写涉及的 Flash 扇区，校验通过后复位。",
         );
         if self.busy {
             ui.label("正在等待当前操作完成…");
         }
         if self.failed {
-            ui.colored_label(RED, "调试线程已停止，请重新启动程序");
+            ui.colored_label(pal().red, "调试线程已停止，请重新启动程序");
         }
         ui.horizontal(|ui| {
             let cancel = ui.button("取消").clicked();
-            let button = Button::new(RichText::new("确认烧写").color(AMBER));
+            let button = Button::new(RichText::new("确认烧写").color(pal().amber));
             (ui.add_enabled(ready, button).clicked(), cancel)
         })
         .inner

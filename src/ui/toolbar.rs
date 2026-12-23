@@ -38,10 +38,6 @@ const TOOLS: &[Tool] = &[
     GoTo, Reset, Verify, Flash, Layout, Help,
 ];
 
-const SKY: Color = Color::from_rgb(125, 211, 252);
-const LILAC: Color = Color::from_rgb(192, 148, 255);
-const SLATE: Color = Color::from_rgb(173, 193, 213);
-
 impl Tool {
     fn label(self) -> &'static str {
         match self {
@@ -115,7 +111,7 @@ impl Tool {
             Over => "前进到下一处源码位置，跳过函数调用",
             Out => "运行到当前函数的返回位置，需要 DWARF 调用栈信息",
             Mode => "切换 F5、F6 的步进单位，不改变反汇编显示",
-            Reset => "系统复位并暂停，不烧写 Flash",
+            Reset => "系统复位并暂停，运行中也可直接点击，不烧写 Flash",
             Verify => "选择 HEX 文件并校验片内 Flash",
             Flash => "先选择 ELF、HEX、S19、SREC 或 BIN，再确认烧写",
             Find => "按文件名或路径过滤源码",
@@ -129,13 +125,13 @@ impl Tool {
 
     fn accent(self) -> Color {
         match self {
-            Attach | Continue => GREEN,
-            Pause | Flash => AMBER,
-            Detach | Reset => RED,
-            Into | Over | Out => SKY,
-            Verify | Mode => LILAC,
-            Open | Scan => BLUE,
-            _ => SLATE,
+            Attach | Continue => pal().green,
+            Pause | Flash => pal().amber,
+            Detach | Reset => pal().red,
+            Into | Over | Out => pal().sky,
+            Verify | Mode => pal().lilac,
+            Open | Scan => pal().blue,
+            _ => pal().slate,
         }
     }
 
@@ -354,7 +350,9 @@ impl Desk {
             Into => self.state.halted(),
             Over => self.state.halted(),
             Out => self.state.halted() && self.image.as_ref().is_some_and(|img| img.has_debug),
-            Reset => self.state.halted() && !self.traces.live,
+            Reset => {
+                matches!(self.state, State::Running | State::Halted { .. }) && !self.traces.live
+            }
             Flash => true,
             Verify => self.verify_blocker().is_none(),
             Find => self.image.as_ref().is_some_and(|img| !img.files.is_empty()),
@@ -396,10 +394,12 @@ impl Desk {
                 } else {
                     self.entry.trim()
                 };
-                self.confirm(
-                    format!("复位并停在 {stop}？找不到符号时停在复位入口。"),
-                    Action::Reset(self.entry.clone()),
-                )
+                let text = if self.state == State::Running {
+                    format!("目标正在运行，复位并停在 {stop}？找不到符号时停在复位入口。")
+                } else {
+                    format!("复位并停在 {stop}？找不到符号时停在复位入口。")
+                };
+                self.confirm(text, Action::Reset(self.entry.clone()))
             }
             Verify => {
                 if let Some(path) = FileDialog::new()
@@ -452,7 +452,7 @@ impl Desk {
         ui.spacing_mut().item_spacing = vec2(5., 5.);
         ui.spacing_mut().interact_size.y = 26.;
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("SwdTrace").size(19.).strong().color(BLUE));
+            ui.label(RichText::new("SwdTrace").size(19.).strong().color(pal().blue));
             ui.separator();
             button(self, ui, Scan, &mut action);
             ui.add_enabled_ui(self.available(Scan), |ui| {
@@ -473,7 +473,7 @@ impl Desk {
                 self.chip_picker(ui);
                 ui.scope(|ui| {
                     if ui.is_enabled() {
-                        ui.visuals_mut().override_text_color = Some(AMBER)
+                        ui.visuals_mut().override_text_color = Some(pal().amber)
                     }
                     ui.add(
                         egui::DragValue::new(&mut self.speed)
@@ -493,7 +493,7 @@ impl Desk {
             button(self, ui, Layout, &mut action);
             let mut open_help = false;
             let mut open_about = false;
-            ui.menu_button(RichText::new("帮助").color(MUTED), |ui| {
+            ui.menu_button(RichText::new("帮助").color(pal().muted), |ui| {
                 if ui.button("快捷键一览").clicked() {
                     open_help = true;
                     ui.close_menu();
@@ -511,9 +511,32 @@ impl Desk {
             if open_about {
                 self.toolbar.about = true;
             }
+            let mut chosen_appearance = None;
+            ui.menu_button(RichText::new("外观").color(pal().muted), |ui| {
+                for mode in [
+                    theme::Appearance::Light,
+                    theme::Appearance::Dark,
+                    theme::Appearance::System,
+                ] {
+                    if ui
+                        .radio_value(&mut self.appearance, mode, mode.label())
+                        .clicked()
+                    {
+                        chosen_appearance = Some(mode);
+                        ui.close_menu();
+                    }
+                }
+            })
+            .response
+            .on_hover_text("选择界面外观：浅色 / 深色 / 跟随 Windows 系统");
+            if let Some(mode) = chosen_appearance {
+                self.appearance = mode;
+                theme::apply_appearance(ui.ctx(), mode);
+                theme::save(mode);
+            }
             if let Some(img) = &self.image {
                 let name = img.path.file_name().unwrap_or_default().to_string_lossy();
-                ui.add(egui::Label::new(RichText::new(&*name).color(MUTED)).truncate())
+                ui.add(egui::Label::new(RichText::new(&*name).color(pal().muted)).truncate())
                     .on_hover_text(img.path.display().to_string());
             }
         });
@@ -531,10 +554,18 @@ impl Desk {
                 ui.spacing_mut().item_spacing.x = 1.;
                 for (mode, label) in [(false, "源码"), (true, "指令")] {
                     let selected = instruction == mode;
-                    let text = RichText::new(label).color(if selected { SKY } else { MUTED });
+                    let text = RichText::new(label).color(if selected { pal().sky } else { pal().muted });
+                    let btn = Button::new(text)
+                        .selected(selected)
+                        .corner_radius(3.)
+                        .fill(if selected {
+                            ui.visuals().selection.bg_fill
+                        } else {
+                            Color::TRANSPARENT
+                        });
                     let response = ui.add_enabled(
                         self.available(Mode) || (forced && selected),
-                        Button::new(text).selected(selected).corner_radius(3.),
+                        btn,
                     );
                     if response.clicked() && !selected {
                         action = Some(Mode)
@@ -626,6 +657,25 @@ mod tests {
             shortcut(&key_event(Key::F11, Modifiers::CTRL, false)),
             Some(Verify)
         );
+    }
+
+    #[test]
+    fn reset_is_available_while_running_but_not_during_sampling() {
+        let mut desk = Desk::new(&egui::Context::default());
+        assert!(!desk.available(Reset));
+        desk.state = State::Running;
+        assert!(desk.available(Reset));
+        desk.traces.live = true;
+        assert!(!desk.available(Reset));
+        desk.traces.live = false;
+        desk.state = State::Halted {
+            pc: 0x0800_0000,
+            sp: 0,
+            reason: String::new(),
+        };
+        assert!(desk.available(Reset));
+        desk.state = State::Unknown;
+        assert!(!desk.available(Reset));
     }
 
     #[test]
